@@ -79,7 +79,9 @@ def test_experience_registries_report_live_capability_boundaries(tmp_path, monke
     assert integrations["items"] == []
     assert "No external application connectors" in integrations["message"]
     assert approvals["items"] == []
-    assert "not connected" in approvals["message"]
+    assert approvals["state"] == "partial"
+    assert "records your decision" in approvals["message"]
+    assert "does not execute an action" in approvals["message"]
 
 
 def test_database_migration_removes_unassigned_supervisor_placeholder(tmp_path, monkeypatch):
@@ -276,6 +278,48 @@ def test_project_memories_reject_blank_oversized_and_missing_project(tmp_path, m
     assert oversized.status_code == 422
     assert missing_project.status_code == 404
     assert missing_list.status_code == 404
+
+
+def test_approval_requests_are_listed_and_can_be_approved_or_rejected(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch) as client:
+        task = client.post("/api/v1/tasks", json={"objective": "Publish the report"}).json()
+        created = client.post(
+            "/api/v1/approval-requests",
+            json={"title": "Publish report", "detail": "This action will share the report.", "source": "Supervisor", "task_id": task["id"]},
+        )
+        record = created.json()
+        listed = client.get("/api/v1/approval-requests")
+        approved = client.post(f"/api/v1/approval-requests/{record['id']}/approve")
+        duplicate_decision = client.post(f"/api/v1/approval-requests/{record['id']}/reject")
+        second = client.post("/api/v1/approval-requests", json={"title": "Delete draft"}).json()
+        rejected = client.post(f"/api/v1/approval-requests/{second['id']}/reject")
+        missing = client.post("/api/v1/approval-requests/APR-MISSING/approve")
+        final_list = client.get("/api/v1/approval-requests")
+
+    assert created.status_code == 201
+    assert record["status"] == "pending"
+    assert record["title"] == "Publish report"
+    assert record["task_id"] == task["id"]
+    assert listed.json()[0]["id"] == record["id"]
+    assert approved.status_code == 200
+    assert approved.json()["status"] == "approved"
+    assert duplicate_decision.status_code == 409
+    assert rejected.status_code == 200
+    assert rejected.json()["status"] == "rejected"
+    assert missing.status_code == 404
+    assert {entry["status"] for entry in final_list.json()} == {"approved", "rejected"}
+
+
+def test_approval_requests_validate_title_and_task_reference(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch) as client:
+        blank = client.post("/api/v1/approval-requests", json={"title": "   "})
+        missing_task = client.post(
+            "/api/v1/approval-requests",
+            json={"title": "Approve", "task_id": "TASK-MISSING"},
+        )
+
+    assert blank.status_code == 422
+    assert missing_task.status_code == 404
 
 
 def test_project_name_must_contain_text(tmp_path, monkeypatch):

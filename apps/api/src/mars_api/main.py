@@ -72,6 +72,13 @@ class ProjectMemoryUpdate(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
 
 
+class ApprovalRequestCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=160)
+    detail: str = Field(default="", max_length=2000)
+    source: str = Field(default="M.A.R.S", min_length=1, max_length=120)
+    task_id: str | None = Field(default=None, max_length=80)
+
+
 class ProjectRecord(BaseModel):
     id: str
     name: str
@@ -91,6 +98,17 @@ class ProjectMemoryRecord(BaseModel):
     id: str
     project_id: str
     text: str
+    created_at: str
+    updated_at: str
+
+
+class ApprovalRequestRecord(BaseModel):
+    id: str
+    title: str
+    detail: str
+    source: str
+    task_id: str | None
+    status: Literal["pending", "approved", "rejected"]
     created_at: str
     updated_at: str
 
@@ -147,6 +165,7 @@ MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024
 MAX_ATTACHMENTS_PER_TASK = 5
 MAX_PROJECT_FILES = 50
 MAX_PROJECT_MEMORIES = 200
+MAX_PENDING_APPROVAL_REQUESTS = 500
 ALLOWED_ATTACHMENT_TYPES = {
     ".csv": {"text/csv", "application/csv", "text/plain", "application/octet-stream"},
     ".docx": {"application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/octet-stream"},
@@ -268,6 +287,20 @@ def initialize_db() -> None:
         )
         connection.execute(
             """
+            CREATE TABLE IF NOT EXISTS approval_requests (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                source TEXT NOT NULL,
+                task_id TEXT,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
             CREATE TABLE IF NOT EXISTS task_attachments (
                 id TEXT PRIMARY KEY,
                 task_id TEXT NOT NULL,
@@ -312,6 +345,10 @@ def row_to_memory(row: sqlite3.Row) -> MemoryRecord:
 
 def row_to_project_memory(row: sqlite3.Row) -> ProjectMemoryRecord:
     return ProjectMemoryRecord(**dict(row))
+
+
+def row_to_approval_request(row: sqlite3.Row) -> ApprovalRequestRecord:
+    return ApprovalRequestRecord(**dict(row))
 
 
 def row_to_attachment(row: sqlite3.Row) -> TaskAttachmentRecord:
@@ -499,11 +536,93 @@ def list_integrations() -> RegistryStatus:
     )
 
 
+@app.get("/api/v1/approval-requests", response_model=list[ApprovalRequestRecord])
+def list_approval_requests(limit: int = 100) -> list[ApprovalRequestRecord]:
+    bounded_limit = max(1, min(limit, MAX_PENDING_APPROVAL_REQUESTS))
+    with connect_db() as connection:
+        rows = connection.execute(
+            "SELECT id, title, detail, source, task_id, status, created_at, updated_at FROM approval_requests ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, created_at DESC LIMIT ?",
+            (bounded_limit,),
+        ).fetchall()
+    return [row_to_approval_request(row) for row in rows]
+
+
+@app.post("/api/v1/approval-requests", response_model=ApprovalRequestRecord, status_code=201)
+async def create_approval_request(payload: ApprovalRequestCreate) -> ApprovalRequestRecord:
+    title = payload.title.strip()
+    source = payload.source.strip()
+    if not title:
+        raise HTTPException(status_code=422, detail="Approval title must contain text.")
+    if not source:
+        raise HTTPException(status_code=422, detail="Approval source must contain text.")
+    approval_id = "APR-" + uuid4().hex[:12].upper()
+    now = datetime.now(UTC).isoformat()
+    with connect_db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if payload.task_id is not None:
+            task = connection.execute("SELECT id FROM tasks WHERE id = ?", (payload.task_id,)).fetchone()
+            if task is None:
+                raise HTTPException(status_code=404, detail="Task not found.")
+        pending_count = connection.execute(
+            "SELECT COUNT(*) AS count FROM approval_requests WHERE status = 'pending'"
+        ).fetchone()["count"]
+        if pending_count >= MAX_PENDING_APPROVAL_REQUESTS:
+            raise HTTPException(status_code=409, detail="The approval inbox is full.")
+        connection.execute(
+            "INSERT INTO approval_requests (id, title, detail, source, task_id, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
+            (approval_id, title, payload.detail.strip(), source, payload.task_id, now, now),
+        )
+        row = connection.execute(
+            "SELECT id, title, detail, source, task_id, status, created_at, updated_at FROM approval_requests WHERE id = ?",
+            (approval_id,),
+        ).fetchone()
+    assert row is not None
+    record = row_to_approval_request(row)
+    await event_hub.broadcast({"type": "approval.created", "approval": record.model_dump()})
+    return record
+
+
+async def resolve_approval_request(approval_id: str, decision: Literal["approved", "rejected"]) -> ApprovalRequestRecord:
+    updated_at = datetime.now(UTC).isoformat()
+    with connect_db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            "SELECT id, title, detail, source, task_id, status, created_at, updated_at FROM approval_requests WHERE id = ?",
+            (approval_id,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Approval request not found.")
+        if row["status"] != "pending":
+            raise HTTPException(status_code=409, detail="This approval request has already been resolved.")
+        connection.execute(
+            "UPDATE approval_requests SET status = ?, updated_at = ? WHERE id = ?",
+            (decision, updated_at, approval_id),
+        )
+        resolved_row = connection.execute(
+            "SELECT id, title, detail, source, task_id, status, created_at, updated_at FROM approval_requests WHERE id = ?",
+            (approval_id,),
+        ).fetchone()
+    assert resolved_row is not None
+    record = row_to_approval_request(resolved_row)
+    await event_hub.broadcast({"type": "approval.updated", "approval": record.model_dump()})
+    return record
+
+
+@app.post("/api/v1/approval-requests/{approval_id}/approve", response_model=ApprovalRequestRecord)
+async def approve_approval_request(approval_id: str) -> ApprovalRequestRecord:
+    return await resolve_approval_request(approval_id, "approved")
+
+
+@app.post("/api/v1/approval-requests/{approval_id}/reject", response_model=ApprovalRequestRecord)
+async def reject_approval_request(approval_id: str) -> ApprovalRequestRecord:
+    return await resolve_approval_request(approval_id, "rejected")
+
+
 @app.get("/api/v1/approvals", response_model=RegistryStatus)
 def list_approvals() -> RegistryStatus:
     return RegistryStatus(
-        state="not_connected",
-        message="The approval workflow is not connected; there are no actionable approvals.",
+        state="partial",
+        message="The local approval inbox is available. Approving or rejecting a request records your decision but does not execute an action.",
         items=[],
     )
 

@@ -50,6 +50,7 @@ export type ApiTaskLogStatus = { message: string; items: ApiTaskLog[] }
 export type ApiProject = { id: string; name: string; description: string; status: 'active' | 'archived'; created_at: string }
 export type ApiProjectFile = { id: string; project_id: string; filename: string; media_type: string; size_bytes: number; sha256: string; created_at: string }
 export type ApiProjectMemory = { id: string; project_id: string; text: string; created_at: string; updated_at: string }
+export type ApiApprovalRequest = { id: string; title: string; detail: string; source: string; task_id: string | null; status: 'pending' | 'approved' | 'rejected'; created_at: string; updated_at: string }
 export type ApiMemory = { id: string; text: string; created_at: string; updated_at: string }
 
 const apiBaseUrl = (import.meta.env?.VITE_MARS_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '')
@@ -97,6 +98,14 @@ export function getMarsIntegrations() {
 
 export function getMarsApprovals() {
   return apiFetch<ApiRegistry>('/api/v1/approvals')
+}
+
+export function getMarsApprovalRequests() {
+  return apiFetch<ApiApprovalRequest[]>('/api/v1/approval-requests?limit=100')
+}
+
+export function respondToMarsApproval(approvalId: string, decision: 'approve' | 'reject') {
+  return apiFetch<ApiApprovalRequest>(`/api/v1/approval-requests/${encodeURIComponent(approvalId)}/${decision}`, { method: 'POST' })
 }
 
 export function getMarsLogs(limit = 50) {
@@ -252,7 +261,7 @@ export function toUiTask(task: ApiTask): UiTask {
   return { ...task, status, time }
 }
 
-export function subscribeToMarsEvents(onTaskEvent: () => void, onProjectMemoryEvent?: () => void) {
+export function subscribeToMarsEvents(onTaskEvent: () => void, onProjectMemoryEvent?: () => void, onApprovalEvent?: () => void) {
   try {
     const socket = new WebSocket(websocketUrl())
     socket.addEventListener('message', (event) => {
@@ -260,6 +269,7 @@ export function subscribeToMarsEvents(onTaskEvent: () => void, onProjectMemoryEv
         const payload = JSON.parse(String(event.data)) as { type?: string }
         if (payload.type?.startsWith('task.')) onTaskEvent()
         if (payload.type?.startsWith('project.memory.')) onProjectMemoryEvent?.()
+        if (payload.type?.startsWith('approval.')) onApprovalEvent?.()
       } catch {
         // Ignore malformed events; task data is reloaded from the API.
       }

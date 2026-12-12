@@ -33,7 +33,7 @@ import {
 } from '@phosphor-icons/react'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { archiveMarsProject, cancelMarsTask, createMarsMemory, createMarsProject, createMarsProjectMemory, createMarsTask, deleteMarsMemory, deleteMarsProjectFile, deleteMarsProjectMemory, downloadMarsProjectFile, generateMarsResponse, getMarsApprovals, getMarsCapabilities, getMarsHealth, getMarsIntegrations, getMarsLogs, getMarsMemories, getMarsModelStatus, getMarsProjectFiles, getMarsProjectMemories, getMarsProjects, getMarsTasks, subscribeToMarsEvents, toUiTask, updateMarsMemory, updateMarsProjectMemory, uploadMarsProjectFile, type ApiMemory, type ApiModelStatus, type ApiProject, type ApiProjectFile, type ApiProjectMemory, type ApiRegistry } from './api'
+import { archiveMarsProject, cancelMarsTask, createMarsMemory, createMarsProject, createMarsProjectMemory, createMarsTask, deleteMarsMemory, deleteMarsProjectFile, deleteMarsProjectMemory, downloadMarsProjectFile, generateMarsResponse, getMarsApprovalRequests, getMarsApprovals, getMarsCapabilities, getMarsHealth, getMarsIntegrations, getMarsLogs, getMarsMemories, getMarsModelStatus, getMarsProjectFiles, getMarsProjectMemories, getMarsProjects, getMarsTasks, respondToMarsApproval, subscribeToMarsEvents, toUiTask, updateMarsMemory, updateMarsProjectMemory, uploadMarsProjectFile, type ApiApprovalRequest, type ApiMemory, type ApiModelStatus, type ApiProject, type ApiProjectFile, type ApiProjectMemory, type ApiRegistry } from './api'
 
 type PageKey = 'overview' | 'voice' | 'activity' | 'workspace' | 'integrations' | 'memory' | 'capabilities'
 type TaskStatus = 'Running' | 'Queued' | 'Complete' | 'Cancelled'
@@ -80,6 +80,7 @@ function App() {
   const [capabilityRegistry, setCapabilityRegistry] = useState<ApiRegistry | null>(null)
   const [integrationRegistry, setIntegrationRegistry] = useState<ApiRegistry | null>(null)
   const [approvalRegistry, setApprovalRegistry] = useState<ApiRegistry | null>(null)
+  const [approvalRequests, setApprovalRequests] = useState<ApiApprovalRequest[]>([])
   const [activityLogMessage, setActivityLogMessage] = useState('Task and execution history is unavailable while the local API is offline.')
   const [commandText, setCommandText] = useState('')
   const [isListening, setIsListening] = useState(false)
@@ -197,13 +198,14 @@ function App() {
     const refreshTasks = async () => {
       try {
         await getMarsHealth()
-        const [remoteTasks, remoteProjects, remoteModelStatus, remoteCapabilities, remoteIntegrations, remoteApprovals, recentLogs, remoteMemories] = await Promise.all([
+        const [remoteTasks, remoteProjects, remoteModelStatus, remoteCapabilities, remoteIntegrations, remoteApprovals, remoteApprovalRequests, recentLogs, remoteMemories] = await Promise.all([
           getMarsTasks(),
           getMarsProjects().catch(() => null),
           getMarsModelStatus().catch(() => null),
           getMarsCapabilities().catch(() => null),
           getMarsIntegrations().catch(() => null),
           getMarsApprovals().catch(() => null),
+          getMarsApprovalRequests().catch(() => []),
           getMarsLogs(50).catch(() => null),
           getMarsMemories().catch(() => null),
         ])
@@ -238,13 +240,14 @@ function App() {
         setCapabilityRegistry(remoteCapabilities)
         setIntegrationRegistry(remoteIntegrations)
         setApprovalRegistry(remoteApprovals)
+        setApprovalRequests(remoteApprovalRequests)
         setActivityLogMessage(recentLogs?.message ?? 'Saved task history is available; tool execution logs are not connected.')
         if (syncedMemories) {
           memoriesRef.current = syncedMemories
           setMemories(syncedMemories)
         }
         if (!eventsStarted) {
-          socket = subscribeToMarsEvents(() => { void refreshTasks() })
+          socket = subscribeToMarsEvents(() => { void refreshTasks() }, undefined, () => { void refreshTasks() })
           eventsStarted = true
         }
       } catch {
@@ -255,6 +258,7 @@ function App() {
           setCapabilityRegistry(null)
           setIntegrationRegistry(null)
           setApprovalRegistry(null)
+          setApprovalRequests([])
           setActivityLogMessage('Task and execution history is unavailable while the local API is offline.')
         }
       }
@@ -388,6 +392,20 @@ function App() {
       notify('Queued task cancelled.')
     } catch {
       notify('This task could not be cancelled. Refresh the task history and try again.')
+    }
+  }
+
+  const resolveApproval = async (approvalId: string, decision: 'approve' | 'reject') => {
+    try {
+      const updated = await respondToMarsApproval(approvalId, decision)
+      setApprovalRequests((current) => current.map((entry) => entry.id === updated.id ? updated : entry))
+      notify(decision === 'approve'
+        ? 'Approval recorded. No action runs automatically in this phase.'
+        : 'Approval rejected and recorded.')
+      return true
+    } catch {
+      notify('The approval could not be updated. Refresh the inbox and try again.')
+      return false
     }
   }
 
@@ -587,6 +605,7 @@ function App() {
               onNavigate={setPage}
               apiState={apiState}
               modelStatus={modelStatus}
+              pendingApprovalCount={approvalRequests.filter((item) => item.status === 'pending').length}
             />
           )}
           {page === 'voice' && <VoiceScreen
@@ -607,7 +626,7 @@ function App() {
             onClearHistory={() => setConversations([])}
             onRemoveEntry={(id) => setConversations((current) => current.filter((entry) => entry.id !== id))}
           />}
-          {page === 'activity' && <ActivityScreen tasks={tasks} onToast={notify} onCancelTask={cancelQueuedTask} apiState={apiState} logMessage={activityLogMessage} approvals={approvalRegistry} />}
+          {page === 'activity' && <ActivityScreen tasks={tasks} onToast={notify} onCancelTask={cancelQueuedTask} onResolveApproval={resolveApproval} apiState={apiState} logMessage={activityLogMessage} approvals={approvalRegistry} approvalRequests={approvalRequests} />}
           {page === 'workspace' && <WorkspaceScreen projects={projects} onCreateProject={createProject} onArchiveProject={archiveProject} onToast={notify} />}
           {page === 'integrations' && <IntegrationsScreen onToast={notify} modelStatus={modelStatus} apiState={apiState} registry={integrationRegistry} />}
           {page === 'memory' && <MemoryScreen memories={memories} projects={projects} apiState={apiState} onSave={saveMemory} onUpdate={updateMemory} onRemove={removeMemory} />}
@@ -661,6 +680,7 @@ function OverviewScreen({
   onNavigate,
   apiState,
   modelStatus,
+  pendingApprovalCount,
 }: {
   tasks: Task[]
   projects: ApiProject[]
@@ -672,6 +692,7 @@ function OverviewScreen({
   onNavigate: (page: PageKey) => void
   apiState: 'checking' | 'connected' | 'offline'
   modelStatus: ApiModelStatus | null
+  pendingApprovalCount: number
 }) {
   const runningTask = tasks.find((task) => task.status === 'Running')
   const completedCount = tasks.filter((task) => task.status === 'Complete').length
@@ -715,7 +736,7 @@ function OverviewScreen({
             <span className="summary-divider" />
             <div className="summary-item"><span className="summary-number">{completedCount.toString().padStart(2, '0')}</span><span>Completed today</span></div>
             <span className="summary-divider" />
-            <button className="summary-item approval-summary" onClick={() => onNavigate('activity')}><span className="summary-number">00</span><span>Needs approval</span><ArrowUpRight size={14} /></button>
+            <button className="summary-item approval-summary" onClick={() => onNavigate('activity')}><span className="summary-number">{String(pendingApprovalCount).padStart(2, '0')}</span><span>Needs approval</span><ArrowUpRight size={14} /></button>
           </div>
         </section>
 
@@ -864,9 +885,26 @@ function TaskCard({ task }: { task: Task }) {
   )
 }
 
-function ActivityScreen({ tasks, onToast, onCancelTask, apiState, logMessage, approvals }: { tasks: Task[]; onToast: (message: string) => void; onCancelTask: (task: Task) => void; apiState: 'checking' | 'connected' | 'offline'; logMessage: string; approvals: ApiRegistry | null }) {
+function ActivityScreen({ tasks, onToast, onCancelTask, onResolveApproval, apiState, logMessage, approvals, approvalRequests }: {
+  tasks: Task[]
+  onToast: (message: string) => void
+  onCancelTask: (task: Task) => void
+  onResolveApproval: (approvalId: string, decision: 'approve' | 'reject') => Promise<boolean>
+  apiState: 'checking' | 'connected' | 'offline'
+  logMessage: string
+  approvals: ApiRegistry | null
+  approvalRequests: ApiApprovalRequest[]
+}) {
   const [filter, setFilter] = useState<'All' | TaskStatus>('All')
+  const [resolvingApprovalId, setResolvingApprovalId] = useState<string | null>(null)
   const visibleTasks = filter === 'All' ? tasks : tasks.filter((task) => task.status === filter)
+  const pendingApprovals = approvalRequests.filter((approval) => approval.status === 'pending')
+  const resolvedApprovals = approvalRequests.filter((approval) => approval.status !== 'pending').slice(0, 10)
+  const resolveApproval = async (approvalId: string, decision: 'approve' | 'reject') => {
+    setResolvingApprovalId(approvalId)
+    await onResolveApproval(approvalId, decision)
+    setResolvingApprovalId(null)
+  }
   return (
     <div className="screen">
       <PageHeading eyebrow="TASK HISTORY" title="Activity" description="Follow task progress and review decisions as M.A.R.S works." />
@@ -888,7 +926,16 @@ function ActivityScreen({ tasks, onToast, onCancelTask, apiState, logMessage, ap
         </div>)}
         {!visibleTasks.length && <EmptyState title="Nothing in this filter" detail="New task activity will appear here." />}
       </section>
-      <section className="approval-empty content-section"><div className="approval-symbol"><ShieldCheck size={20} /></div><div><h2>{approvals?.state === 'not_connected' ? 'Approval workflow not connected' : approvals ? 'No approvals waiting' : 'Approval status unavailable'}</h2><p>{approvals?.message ?? 'Start the local API to check the approval service.'}</p></div><span className="approval-count">{approvals ? String(approvals.items.length).padStart(2, '0') : '—'}</span></section>
+      <section className="approval-inbox content-section">
+        <div className="approval-inbox-heading"><div className="approval-symbol"><ShieldCheck size={20} /></div><div><h2>Approval inbox</h2><p>{approvals?.message ?? 'Start the local API to check the approval service.'}</p></div><span className="approval-count">{String(pendingApprovals.length).padStart(2, '0')}</span></div>
+        {pendingApprovals.length ? <div className="approval-request-list">{pendingApprovals.map((approval) => <article className="approval-request" key={approval.id}>
+          <div className="approval-request-heading"><h3>{approval.title}</h3><span>NEEDS REVIEW</span></div>
+          <p>{approval.detail || 'No additional details were provided.'}</p>
+          <div className="approval-request-meta"><span>{approval.source}</span>{approval.task_id && <span>{approval.task_id}</span>}<span>{new Date(approval.created_at).toLocaleString()}</span></div>
+          <div className="approval-request-actions"><button disabled={apiState !== 'connected' || resolvingApprovalId !== null} onClick={() => void resolveApproval(approval.id, 'reject')}>Reject</button><button disabled={apiState !== 'connected' || resolvingApprovalId !== null} onClick={() => void resolveApproval(approval.id, 'approve')}>{resolvingApprovalId === approval.id ? 'Saving…' : 'Approve'}</button></div>
+        </article>)}</div> : <EmptyState title="No approvals waiting" detail={apiState === 'connected' ? 'New requests from connected services will appear here. Decisions are recorded, but actions do not run in this phase.' : 'Connect the local API to load approval requests.'} />}
+        {resolvedApprovals.length > 0 && <details className="approval-history"><summary>Recently resolved ({resolvedApprovals.length})</summary>{resolvedApprovals.map((approval) => <div className="approval-resolved" key={approval.id}><div><strong>{approval.title}</strong><span>{approval.source} · {new Date(approval.updated_at).toLocaleString()}</span></div><b className={approval.status}>{approval.status}</b></div>)}</details>}
+      </section>
     </div>
   )
 }

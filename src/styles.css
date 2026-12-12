@@ -246,6 +246,31 @@ kbd { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 
 .approval-empty h2 { margin: 0; color: #4c5048; font-size: 10px; font-weight: 650; }
 .approval-empty p { max-width: 550px; margin: 5px 0 0; color: #92948b; font-size: 9px; line-height: 1.5; }
 .approval-count { margin-left: auto; color: #85877e; font-family: ui-monospace, monospace; font-size: 11px; }
+.approval-inbox { margin-top: 16px; padding: 18px 20px; }
+.approval-inbox-heading { display: flex; align-items: center; gap: 12px; }
+.approval-inbox-heading > div:nth-child(2) { min-width: 0; flex: 1; }
+.approval-inbox-heading h2 { margin: 0; color: #4c5048; font-size: 11px; font-weight: 650; }
+.approval-inbox-heading p { max-width: 620px; margin: 5px 0 0; color: #92948b; font-size: 9px; line-height: 1.5; }
+.approval-request-list { display: grid; gap: 8px; margin-top: 15px; }
+.approval-request { border: 1px solid #e7e4dc; border-radius: 6px; padding: 14px; background: #fcfbf8; }
+.approval-request-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.approval-request-heading h3 { margin: 0; color: #4f544b; font-size: 10px; font-weight: 650; }
+.approval-request-heading > span { flex: 0 0 auto; border-radius: 10px; padding: 4px 7px; background: #f5eee6; color: #95775f; font-size: 7px; font-weight: 700; letter-spacing: .04em; }
+.approval-request > p { margin: 8px 0 0; color: #7d8177; font-size: 9px; line-height: 1.55; white-space: pre-wrap; }
+.approval-request-meta { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 10px; color: #999b92; font-size: 8px; }
+.approval-request-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 12px; }
+.approval-request-actions button { min-height: 29px; border: 1px solid #e5ddd5; border-radius: 4px; padding: 0 10px; background: #fbf8f4; color: #8c6958; font-size: 9px; cursor: pointer; }
+.approval-request-actions button:last-child { border-color: #3c473d; background: #354036; color: #eff1ea; }
+.approval-request-actions button:disabled { cursor: wait; opacity: .5; }
+.approval-history { margin-top: 13px; border-top: 1px solid #efeee8; padding-top: 12px; color: #788071; font-size: 9px; }
+.approval-history summary { cursor: pointer; }
+.approval-resolved { display: flex; justify-content: space-between; align-items: center; gap: 12px; border-top: 1px solid #f0efe9; padding: 9px 0; }
+.approval-resolved > div { display: grid; gap: 4px; min-width: 0; }
+.approval-resolved strong { color: #5e6259; font-size: 9px; font-weight: 600; }
+.approval-resolved span { color: #999b92; font-size: 8px; }
+.approval-resolved b { font-size: 8px; font-weight: 600; text-transform: uppercase; }
+.approval-resolved b.approved { color: #718064; }
+.approval-resolved b.rejected { color: #956e5c; }
 
 /* Workspace */
 .workspace-summary { min-height: 174px; overflow: hidden; position: relative; display: flex; align-items: center; justify-content: space-between; border: 1px solid #e4e3dc; border-radius: 8px; background: #efefe8; padding: 25px 31px; }

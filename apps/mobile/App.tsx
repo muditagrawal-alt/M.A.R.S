@@ -30,6 +30,7 @@ type Task = {
 type Memory = { id: string; text: string; created_at: string; updated_at: string }
 type Project = { id: string; name: string; description: string; status: 'active' | 'archived'; created_at: string }
 type ProjectMemory = { id: string; project_id: string; text: string; created_at: string; updated_at: string }
+type ApprovalRequest = { id: string; title: string; detail: string; source: string; task_id: string | null; status: 'pending' | 'approved' | 'rejected'; created_at: string; updated_at: string }
 type VoiceMessage = { id: string; role: 'user' | 'assistant'; text: string; provider?: string; model?: string }
 type VoiceLocale = 'en-IN' | 'hi-IN' | 'en-US'
 type VoiceGeneration = { provider: string; model: string; text: string; created_at: string }
@@ -148,6 +149,8 @@ export default function App() {
   const [tasks, setTasks] = useState<Task[]>([])
   const [memories, setMemories] = useState<Memory[]>([])
   const [projects, setProjects] = useState<Project[]>([])
+  const [approvalRequests, setApprovalRequests] = useState<ApprovalRequest[]>([])
+  const [approvalMessage, setApprovalMessage] = useState('')
   const [selectedProjectId, setSelectedProjectId] = useState('')
   const [projectMemories, setProjectMemories] = useState<ProjectMemory[]>([])
   const [projectMemoryDraft, setProjectMemoryDraft] = useState('')
@@ -224,10 +227,11 @@ export default function App() {
     setRefreshing(true)
     try {
       await apiRequest<{ status: string }>(baseUrl, token, '/health')
-      const [remoteTasks, remoteMemories, remoteProjects] = await Promise.all([
+      const [remoteTasks, remoteMemories, remoteProjects, remoteApprovals] = await Promise.all([
         apiRequest<Task[]>(baseUrl, token, '/api/v1/tasks?limit=100'),
         apiRequest<Memory[]>(baseUrl, token, '/api/v1/memories?limit=500'),
         apiRequest<Project[]>(baseUrl, token, '/api/v1/projects?limit=100'),
+        apiRequest<ApprovalRequest[]>(baseUrl, token, '/api/v1/approval-requests?limit=100').catch(() => []),
       ])
       const activeProjectId = remoteProjects.some((project) => project.id === selectedProjectId)
         ? selectedProjectId
@@ -244,6 +248,7 @@ export default function App() {
       setTasks(remoteTasks)
       setMemories(remoteMemories)
       setProjects(remoteProjects)
+      setApprovalRequests(remoteApprovals)
       setSelectedProjectId(activeProjectId)
       setProjectMemories(remoteProjectMemories)
       setProjectMemoryMessage(projectMemoryLoadError)
@@ -284,6 +289,8 @@ export default function App() {
       setTokenDraft('')
       if (hostChanged) {
         setProjects([])
+        setApprovalRequests([])
+        setApprovalMessage('')
         setSelectedProjectId('')
         setProjectMemories([])
         setVoiceMessages([])
@@ -318,6 +325,8 @@ export default function App() {
               setTasks([])
               setMemories([])
               setProjects([])
+              setApprovalRequests([])
+              setApprovalMessage('')
               setSelectedProjectId('')
               setProjectMemories([])
               setProjectMemoryDraft('')
@@ -547,6 +556,23 @@ export default function App() {
     }
   }
 
+  const decideApproval = async (approval: ApprovalRequest, decision: 'approve' | 'reject') => {
+    if (!token || busy || approval.status !== 'pending') return
+    setBusy(true)
+    setApprovalMessage('')
+    try {
+      const updated = await apiRequest<ApprovalRequest>(baseUrl, token, `/api/v1/approval-requests/${encodeURIComponent(approval.id)}/${decision}`, { method: 'POST' })
+      setApprovalRequests((current) => current.map((entry) => entry.id === updated.id ? updated : entry))
+      setApprovalMessage(decision === 'approve'
+        ? 'Approval recorded. No action runs automatically in this phase.'
+        : 'Approval rejected and recorded.')
+    } catch (error) {
+      setApprovalMessage(error instanceof Error ? error.message : 'The approval could not be updated.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const startSpeechCapture = async () => {
     setVoiceStatus('')
     if (Platform.OS === 'web') {
@@ -634,6 +660,7 @@ export default function App() {
   }
 
   const connected = connectionState === 'connected'
+  const pendingApprovals = approvalRequests.filter((approval) => approval.status === 'pending')
 
   return (
     <SafePage>
@@ -788,6 +815,20 @@ export default function App() {
           </View>
 
           <View style={styles.sectionHeading}>
+            <View><Text style={styles.sectionTitle}>Approval inbox</Text><Text style={styles.sectionSubtitle}>{connected ? `${pendingApprovals.length} pending · refreshes with your host` : 'Connect your MARS host to load approvals'}</Text></View>
+          </View>
+          <View style={styles.card}>
+            {approvalMessage ? <Text accessibilityLiveRegion="polite" style={styles.approvalStatus}>{approvalMessage}</Text> : null}
+            {pendingApprovals.map((approval) => <View key={approval.id} style={styles.approvalCard}>
+              <View style={styles.approvalHeading}><Text style={styles.approvalTitle}>{approval.title}</Text><Text style={styles.approvalBadge}>REVIEW</Text></View>
+              <Text style={styles.approvalDetail}>{approval.detail || 'No additional details were provided.'}</Text>
+              <Text style={styles.approvalMeta}>{approval.source}{approval.task_id ? ` · ${approval.task_id}` : ''} · {readableTime(approval.created_at)}</Text>
+              <View style={styles.approvalActions}><Pressable accessibilityRole="button" disabled={!token || busy} onPress={() => void decideApproval(approval, 'reject')} style={styles.approvalReject}><Text style={styles.approvalRejectText}>{busy ? 'Working…' : 'Reject'}</Text></Pressable><Pressable accessibilityRole="button" disabled={!token || busy} onPress={() => void decideApproval(approval, 'approve')} style={styles.approvalApprove}><Text style={styles.approvalApproveText}>{busy ? 'Working…' : 'Approve'}</Text></Pressable></View>
+            </View>)}
+            {!pendingApprovals.length ? <View style={styles.emptyCard}><Text style={styles.emptyTitle}>{connected ? 'No approvals waiting' : 'Approval inbox unavailable'}</Text><Text style={styles.emptyText}>{connected ? 'Requests from connected services will appear here. Decisions are recorded, but actions do not execute in this phase.' : 'Connect the host URL and token to review approval requests.'}</Text></View> : null}
+          </View>
+
+          <View style={styles.sectionHeading}>
             <View><Text style={styles.sectionTitle}>Requests</Text><Text style={styles.sectionSubtitle}>{lastUpdated ? `Updated ${readableTime(lastUpdated)}` : 'Queued work on your MARS host'}</Text></View>
             <Pressable accessibilityRole="button" disabled={!token || refreshing} onPress={() => void refresh()} style={styles.refreshButton}><Text style={styles.refreshButtonText}>{refreshing ? 'Loading' : 'Refresh'}</Text></Pressable>
           </View>
@@ -896,6 +937,18 @@ const styles = StyleSheet.create({
   projectMemoryActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 14 },
   projectMemoryActionText: { color: '#c6d6b7', fontSize: 8, fontWeight: '600', padding: 5 },
   projectMemoryEmpty: { alignItems: 'center', padding: 15 },
+  approvalStatus: { color: '#c9d7bd', fontSize: 9, lineHeight: 14, marginBottom: 9 },
+  approvalCard: { borderWidth: 1, borderColor: '#41483f', borderRadius: 8, backgroundColor: '#242a24', padding: 12, marginBottom: 8 },
+  approvalHeading: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+  approvalTitle: { flex: 1, color: '#e4e8dd', fontSize: 10, fontWeight: '700' },
+  approvalBadge: { color: '#d6b08d', fontSize: 7, fontWeight: '700', letterSpacing: 0.6 },
+  approvalDetail: { color: '#a6ada1', fontSize: 9, lineHeight: 14, marginTop: 7 },
+  approvalMeta: { color: '#858d81', fontSize: 8, lineHeight: 13, marginTop: 8 },
+  approvalActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 8, marginTop: 10 },
+  approvalReject: { minHeight: 31, justifyContent: 'center', borderWidth: 1, borderColor: '#665148', borderRadius: 5, paddingHorizontal: 11 },
+  approvalRejectText: { color: '#d5a187', fontSize: 8, fontWeight: '600' },
+  approvalApprove: { minHeight: 31, justifyContent: 'center', borderRadius: 5, paddingHorizontal: 11, backgroundColor: '#b5c7a7' },
+  approvalApproveText: { color: '#283127', fontSize: 8, fontWeight: '700' },
   attachmentActions: { flexDirection: 'row', gap: 9, marginBottom: 7 },
   attachmentButton: { minHeight: 32, justifyContent: 'center', borderWidth: 1, borderColor: '#4b5548', borderRadius: 6, paddingHorizontal: 10 },
   attachmentButtonText: { color: '#c7d0be', fontSize: 9, fontWeight: '600' },
