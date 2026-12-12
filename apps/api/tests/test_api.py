@@ -1,10 +1,22 @@
+import json
+from io import BytesIO
 from types import SimpleNamespace
+from urllib.error import HTTPError
 
 from google import genai
 from fastapi.testclient import TestClient
+import pytest
 
 from mars_api import main
-from mars_api.models import GeminiProvider, ModelGateway, ProviderResult, TokenUsage
+from mars_api import models as model_adapters
+from mars_api.models import (
+    GeminiProvider,
+    GroqProvider,
+    ModelGateway,
+    ModelProviderError,
+    ProviderResult,
+    TokenUsage,
+)
 
 
 def make_client(tmp_path, monkeypatch):
@@ -36,8 +48,10 @@ def test_model_status_reports_unconfigured_without_exposing_secret(tmp_path, mon
     assert status.json()["model"] == "test-model"
     assert status.json()["status"] == "not_configured"
     assert status.json()["configured"] is False
+    assert status.json()["daily_token_limit"] == 100_000
+    assert status.json()["tokens_remaining_today"] == 100_000
     assert unavailable.status_code == 503
-    assert "GEMINI_API_KEY" in unavailable.json()["detail"]
+    assert "No enabled model provider" in unavailable.json()["detail"]
 
 
 def test_model_generation_uses_provider_and_records_token_usage(tmp_path, monkeypatch):
@@ -112,8 +126,8 @@ def test_gemini_adapter_uses_stateless_interactions_and_reads_usage(monkeypatch)
             )
 
     class FakeClient:
-        def __init__(self, api_key):
-            calls.append({"api_key": api_key})
+        def __init__(self, api_key, http_options):
+            calls.append({"api_key": api_key, "retry_attempts": http_options.retry_options.attempts})
             self.interactions = FakeInteractions()
 
     monkeypatch.setattr(genai, "Client", FakeClient)
@@ -124,7 +138,7 @@ def test_gemini_adapter_uses_stateless_interactions_and_reads_usage(monkeypatch)
     assert result.text == "Generated text."
     assert result.usage == TokenUsage(input_tokens=3, output_tokens=5, total_tokens=8)
     assert calls == [
-        {"api_key": "fake-key"},
+        {"api_key": "fake-key", "retry_attempts": 2},
         {
             "model": "test-model",
             "input": "Explain the API.",
@@ -137,6 +151,221 @@ def test_gemini_adapter_uses_stateless_interactions_and_reads_usage(monkeypatch)
             },
         },
     ]
+
+
+def test_groq_adapter_uses_openai_compatible_json_schema_and_usage(monkeypatch):
+    calls = []
+    schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
+
+    def fake_urlopen(request, timeout):
+        calls.append((request, timeout, json.loads(request.data)))
+        response = {
+            "choices": [{"message": {"content": '{"ok":true}'}}],
+            "usage": {"prompt_tokens": 7, "completion_tokens": 2, "total_tokens": 9},
+        }
+        return BytesIO(json.dumps(response).encode("utf-8"))
+
+    monkeypatch.setattr(model_adapters, "urlopen", fake_urlopen)
+    result = GroqProvider("fake-groq-key").generate("Return JSON.", "groq-model", 80, schema)
+
+    request, timeout, body = calls[0]
+    assert request.full_url == GroqProvider.endpoint
+    assert request.get_header("Authorization") == "Bearer fake-groq-key"
+    assert timeout == 45
+    assert body["response_format"] == {
+        "type": "json_schema",
+        "json_schema": {"name": "mars_response", "strict": True, "schema": schema},
+    }
+    assert result.text == '{"ok":true}'
+    assert result.usage == TokenUsage(input_tokens=7, output_tokens=2, total_tokens=9)
+
+
+def test_groq_rate_limit_exposes_retry_after_without_provider_details(monkeypatch):
+    def rate_limited(request, timeout):
+        raise HTTPError(request.full_url, 429, "rate limit", {"Retry-After": "3"}, None)
+
+    monkeypatch.setattr(model_adapters, "urlopen", rate_limited)
+    with pytest.raises(ModelProviderError) as error:
+        GroqProvider("fake-groq-key").generate("Hello", "groq-model", 80)
+
+    assert error.value.status_code == 429
+    assert error.value.retry_after == 3
+    assert error.value.retryable is True
+    assert "fake-groq-key" not in str(error.value)
+
+
+def test_gateway_uses_opt_in_fallback_only_for_retryable_primary_failures():
+    class PrimaryProvider:
+        def generate(self, prompt, model, max_output_tokens, response_schema=None):
+            raise ModelProviderError("temporary issue", status_code=503, retryable=True)
+
+    class FallbackProvider:
+        def __init__(self):
+            self.calls = []
+
+        def generate(self, prompt, model, max_output_tokens, response_schema=None):
+            self.calls.append((prompt, model, max_output_tokens))
+            return ProviderResult(text="Fallback answer.", usage=TokenUsage(total_tokens=6))
+
+    fallback = FallbackProvider()
+    disabled = ModelGateway(
+        api_key=None,
+        model="primary-model",
+        provider=PrimaryProvider(),
+        fallback_provider=fallback,
+        fallback_model="groq-model",
+        fallback_enabled=False,
+    )
+    with pytest.raises(ModelProviderError):
+        disabled.generate("hello")
+    assert fallback.calls == []
+
+    enabled = ModelGateway(
+        api_key=None,
+        model="primary-model",
+        provider=PrimaryProvider(),
+        fallback_provider=fallback,
+        fallback_model="groq-model",
+        fallback_enabled=True,
+    )
+    result = enabled.generate("hello")
+    assert result.text == "Fallback answer."
+    assert result.provider == "groq"
+    assert result.model == "groq-model"
+    assert fallback.calls == [("hello", "groq-model", 1024)]
+
+
+def test_gateway_does_not_fallback_after_non_retryable_primary_error():
+    class PrimaryProvider:
+        def generate(self, prompt, model, max_output_tokens, response_schema=None):
+            raise ModelProviderError("invalid credentials", status_code=401, retryable=False)
+
+    class FallbackProvider:
+        def generate(self, prompt, model, max_output_tokens, response_schema=None):
+            raise AssertionError("Fallback must not run for an authentication failure.")
+
+    gateway = ModelGateway(
+        api_key=None,
+        provider=PrimaryProvider(),
+        fallback_provider=FallbackProvider(),
+        fallback_model="groq-model",
+        fallback_enabled=True,
+    )
+    with pytest.raises(ModelProviderError) as error:
+        gateway.generate("hello")
+
+    assert error.value.status_code == 401
+
+
+def test_gateway_environment_configures_fallback_but_keeps_it_opt_in(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
+    monkeypatch.setenv("MARS_GEMINI_MODEL", "primary-model")
+    monkeypatch.setenv("GROQ_API_KEY", "fake-groq-key")
+    monkeypatch.setenv("MARS_GROQ_MODEL", "fallback-model")
+    monkeypatch.setenv("MARS_ENABLE_PROVIDER_FALLBACK", "false")
+    monkeypatch.setenv("MARS_MAX_OUTPUT_TOKENS", "512")
+    monkeypatch.setenv("MARS_DAILY_TOKEN_LIMIT", "12000")
+
+    gateway = ModelGateway.from_env()
+
+    assert gateway.configured is True
+    assert gateway.model == "primary-model"
+    assert gateway.max_output_tokens == 512
+    assert gateway.daily_token_limit == 12_000
+    assert gateway.fallback_enabled is False
+    assert gateway.providers_status()[1].configured is True
+    assert gateway.providers_status()[1].enabled is False
+
+    monkeypatch.setenv("MARS_ENABLE_PROVIDER_FALLBACK", "true")
+    enabled_gateway = ModelGateway.from_env()
+    assert enabled_gateway.fallback_enabled is True
+    assert enabled_gateway.providers_status()[1].enabled is True
+
+
+def test_generation_enforces_daily_token_allowance_before_provider_call(tmp_path, monkeypatch):
+    class CountingProvider:
+        def __init__(self):
+            self.calls = 0
+
+        def generate(self, prompt, model, max_output_tokens, response_schema=None):
+            self.calls += 1
+            return ProviderResult(
+                text="Answer.",
+                usage=TokenUsage(input_tokens=3, output_tokens=2, total_tokens=5),
+            )
+
+    provider = CountingProvider()
+    monkeypatch.setattr(
+        main,
+        "model_gateway",
+        ModelGateway(
+            api_key="fake-key",
+            model="test-model",
+            max_output_tokens=10,
+            daily_token_limit=19,
+            provider=provider,
+        ),
+    )
+    with make_client(tmp_path, monkeypatch) as client:
+        first = client.post("/api/v1/models/generate", json={"prompt": "hello"})
+        second = client.post("/api/v1/models/generate", json={"prompt": "hello"})
+        status = client.get("/api/v1/models")
+
+    assert first.status_code == 200
+    assert second.status_code == 429
+    assert second.headers["retry-after"]
+    assert provider.calls == 1
+    assert status.json()["tokens_today"] == 5
+    assert status.json()["tokens_remaining_today"] == 14
+
+
+def test_generation_estimates_usage_when_provider_omits_token_counts(tmp_path, monkeypatch):
+    class NoUsageProvider:
+        def generate(self, prompt, model, max_output_tokens, response_schema=None):
+            return ProviderResult(text="Answer.", usage=TokenUsage())
+
+    monkeypatch.setattr(
+        main,
+        "model_gateway",
+        ModelGateway(
+            api_key="fake-key",
+            model="test-model",
+            max_output_tokens=4,
+            daily_token_limit=50,
+            provider=NoUsageProvider(),
+        ),
+    )
+    with make_client(tmp_path, monkeypatch) as client:
+        generated = client.post("/api/v1/models/generate", json={"prompt": "abc"})
+        status = client.get("/api/v1/models")
+
+    assert generated.status_code == 200
+    assert generated.json()["usage_estimated"] is True
+    assert generated.json()["usage"] == {"input_tokens": 3, "output_tokens": 4, "total_tokens": 7}
+    assert status.json()["tokens_today"] == 7
+
+
+def test_api_surfaces_provider_retry_after_without_leaking_error(tmp_path, monkeypatch):
+    class RateLimitedProvider:
+        def generate(self, prompt, model, max_output_tokens, response_schema=None):
+            raise ModelProviderError(
+                "private provider error",
+                status_code=429,
+                retry_after=3,
+                retryable=True,
+            )
+
+    monkeypatch.setattr(
+        main,
+        "model_gateway",
+        ModelGateway(api_key="fake-key", provider=RateLimitedProvider()),
+    )
+    with make_client(tmp_path, monkeypatch) as client:
+        response = client.post("/api/v1/models/generate", json={"prompt": "hello"})
+
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "3"
+    assert "private" not in response.text
 
 
 def test_structured_generation_validates_provider_output(tmp_path, monkeypatch):

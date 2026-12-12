@@ -5,8 +5,9 @@ import json
 import os
 import sqlite3
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Lock
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -46,6 +47,7 @@ class TaskRecord(BaseModel):
 
 
 model_gateway = ModelGateway.from_env()
+model_generation_lock = Lock()
 
 
 class EventHub:
@@ -152,25 +154,37 @@ def health() -> dict[str, str]:
     return {"status": "ok", "service": "mars-local-api", "version": app.version}
 
 
-@app.get("/api/v1/models", response_model=ModelStatus)
-def get_model_status() -> ModelStatus:
+def get_today_model_usage() -> sqlite3.Row:
     today = datetime.now(UTC).date().isoformat()
     with connect_db() as connection:
-        row = connection.execute(
+        return connection.execute(
             """
-            SELECT COUNT(*) AS requests, COALESCE(SUM(input_tokens), 0) AS input_tokens,
-                COALESCE(SUM(output_tokens), 0) AS output_tokens
+            SELECT COUNT(*) AS requests,
+                COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                COALESCE(SUM(total_tokens), 0) AS total_tokens
             FROM model_usage WHERE created_at >= ?
             """,
             (today,),
         ).fetchone()
+
+
+@app.get("/api/v1/models", response_model=ModelStatus)
+def get_model_status() -> ModelStatus:
+    row = get_today_model_usage()
+    tokens_today = int(row["total_tokens"])
     configured = model_gateway.configured
     return ModelStatus(
-        provider="gemini",
-        model=model_gateway.model,
+        provider=model_gateway.active_provider,
+        model=model_gateway.active_model,
         configured=configured,
         status="ready" if configured else "not_configured",
         max_output_tokens=model_gateway.max_output_tokens,
+        daily_token_limit=model_gateway.daily_token_limit,
+        tokens_today=tokens_today,
+        tokens_remaining_today=max(0, model_gateway.daily_token_limit - tokens_today),
+        fallback_enabled=model_gateway.fallback_enabled,
+        providers=model_gateway.providers_status(),
         requests_today=int(row["requests"]),
         input_tokens_today=int(row["input_tokens"]),
         output_tokens_today=int(row["output_tokens"]),
@@ -184,50 +198,91 @@ def generate_text(payload: GenerateRequest) -> GenerateResponse:
         raise HTTPException(status_code=422, detail="Prompt must contain text.")
     request_id = "GEN-" + uuid4().hex[:12].upper()
     created_at = datetime.now(UTC).isoformat()
-    try:
-        result = model_gateway.generate(prompt, payload.max_output_tokens, payload.response_schema)
-    except ModelNotConfiguredError as exc:
+    if not model_gateway.configured:
         raise HTTPException(
             status_code=503,
-            detail="Gemini is not configured. Set GEMINI_API_KEY in the backend environment.",
-        ) from exc
-    except ModelProviderError as exc:
-        raise HTTPException(status_code=502, detail="The model provider request failed.") from exc
-
-    with connect_db() as connection:
-        connection.execute(
-            """
-            INSERT INTO model_usage
-                (request_id, provider, model, input_tokens, output_tokens, total_tokens, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                request_id,
-                "gemini",
-                model_gateway.model,
-                result.usage.input_tokens,
-                result.usage.output_tokens,
-                result.usage.total_tokens,
-                created_at,
-            ),
+            detail="No enabled model provider is configured. Configure Gemini or enable a backend fallback.",
         )
-    structured_data: Any | None = None
-    if payload.response_schema is not None:
-        try:
-            structured_data = json.loads(result.text)
-            Draft202012Validator(payload.response_schema).validate(structured_data)
-        except (json.JSONDecodeError, JsonSchemaValidationError) as exc:
+
+    max_output_tokens = model_gateway.output_token_limit(payload.max_output_tokens)
+    estimated_input_tokens = len(prompt.encode("utf-8"))
+    reserved_tokens = estimated_input_tokens + max_output_tokens
+    with model_generation_lock:
+        usage_today = get_today_model_usage()
+        tokens_today = int(usage_today["total_tokens"])
+        if tokens_today + reserved_tokens > model_gateway.daily_token_limit:
+            now = datetime.now(UTC)
+            reset_at = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+            retry_after = max(1, int((reset_at - now).total_seconds()))
             raise HTTPException(
-                status_code=502,
-                detail="Structured model output did not match the requested schema.",
+                status_code=429,
+                detail="The daily model token allowance is exhausted.",
+                headers={"Retry-After": str(retry_after)},
+            )
+
+        try:
+            result = model_gateway.generate(prompt, max_output_tokens, payload.response_schema)
+        except ModelNotConfiguredError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="No enabled model provider is configured. Configure Gemini or enable a backend fallback.",
             ) from exc
+        except ModelProviderError as exc:
+            if exc.status_code == 429:
+                headers = {"Retry-After": str(max(1, int(exc.retry_after)))} if exc.retry_after else None
+                raise HTTPException(
+                    status_code=429,
+                    detail="The model provider rate limit was reached.",
+                    headers=headers,
+                ) from exc
+            status_code = 503 if exc.retryable else 502
+            raise HTTPException(status_code=status_code, detail="The model provider request failed.") from exc
+
+        usage_estimated = result.usage.total_tokens == 0
+        usage = result.usage
+        if usage_estimated:
+            input_tokens = max(usage.input_tokens, estimated_input_tokens)
+            output_tokens = max(usage.output_tokens, max_output_tokens)
+            usage = TokenUsage(
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                total_tokens=input_tokens + output_tokens,
+            )
+        with connect_db() as connection:
+            connection.execute(
+                """
+                INSERT INTO model_usage
+                    (request_id, provider, model, input_tokens, output_tokens, total_tokens, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    request_id,
+                    result.provider,
+                    result.model,
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.total_tokens,
+                    created_at,
+                ),
+            )
+        structured_data: Any | None = None
+        if payload.response_schema is not None:
+            try:
+                structured_data = json.loads(result.text)
+                Draft202012Validator(payload.response_schema).validate(structured_data)
+            except (json.JSONDecodeError, JsonSchemaValidationError) as exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail="Structured model output did not match the requested schema.",
+                ) from exc
     return GenerateResponse(
         request_id=request_id,
-        provider="gemini",
-        model=model_gateway.model,
+        provider=result.provider,
+        model=result.model,
         text=result.text,
         structured_data=structured_data,
-        usage=result.usage,
+        usage=usage,
+        usage_estimated=usage_estimated,
         created_at=created_at,
     )
 

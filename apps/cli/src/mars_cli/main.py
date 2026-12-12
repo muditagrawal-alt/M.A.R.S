@@ -86,6 +86,16 @@ def models_status(ctx: typer.Context) -> None:
     table.add_row("Model", status["model"])
     table.add_row("State", state)
     table.add_row("Max output tokens", str(status["max_output_tokens"]))
+    table.add_row(
+        "Daily tokens",
+        f"{status.get('tokens_today', 0)} / {status.get('daily_token_limit', 'unset')} · "
+        f"{status.get('tokens_remaining_today', 0)} remaining",
+    )
+    fallback = next((provider for provider in status.get("providers", []) if provider.get("role") == "fallback"), None)
+    if fallback:
+        fallback_state = "enabled" if fallback["enabled"] else "disabled"
+        configured = "configured" if fallback["configured"] else "not configured"
+        table.add_row("Fallback", f"{fallback['provider']} · {fallback['model']} · {configured}, {fallback_state}")
     table.add_row("Requests today", str(status["requests_today"]))
     table.add_row("Input tokens today", str(status["input_tokens_today"]))
     table.add_row("Output tokens today", str(status["output_tokens_today"]))
