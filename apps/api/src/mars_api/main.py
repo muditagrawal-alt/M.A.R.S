@@ -146,6 +146,7 @@ def initialize_db() -> None:
             )
             """
         )
+        connection.execute("UPDATE tasks SET agent = 'Not assigned' WHERE agent = 'Supervisor'")
 
 
 def row_to_task(row: sqlite3.Row) -> TaskRecord:
@@ -458,7 +459,7 @@ async def create_task(payload: TaskCreate) -> TaskRecord:
         title=objective,
         detail="Saved locally. The execution engine is not connected in this phase.",
         status="queued",
-        agent="Supervisor",
+        agent="Not assigned",
         created_at=datetime.now(UTC).isoformat(),
     )
     with connect_db() as connection:

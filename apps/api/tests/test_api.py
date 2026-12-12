@@ -79,6 +79,23 @@ def test_experience_registries_report_live_capability_boundaries(tmp_path, monke
     assert "not connected" in approvals["message"]
 
 
+def test_database_migration_removes_unassigned_supervisor_placeholder(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(main, "DB_PATH", tmp_path / "mars-test.sqlite3")
+    main.initialize_db()
+    with main.connect_db() as connection:
+        connection.execute(
+            "INSERT INTO tasks (id, title, detail, status, agent, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            ("TASK-LEGACY", "Old request", "Saved locally.", "queued", "Supervisor", "2026-12-12T00:00:00+00:00"),
+        )
+
+    main.initialize_db()
+
+    with main.connect_db() as connection:
+        agent = connection.execute("SELECT agent FROM tasks WHERE id = ?", ("TASK-LEGACY",)).fetchone()["agent"]
+    assert agent == "Not assigned"
+
+
 def test_logs_expose_saved_task_history_and_label_missing_execution_logs(tmp_path, monkeypatch):
     with make_client(tmp_path, monkeypatch) as client:
         created = client.post("/api/v1/tasks", json={"objective": "Review the project brief"})
@@ -545,6 +562,7 @@ def test_task_create_and_list_persist_in_local_database(tmp_path, monkeypatch):
     assert created.status_code == 201
     assert created.json()["title"] == "Review the project brief"
     assert created.json()["status"] == "queued"
+    assert created.json()["agent"] == "Not assigned"
     assert "not connected" in created.json()["detail"]
     assert listed.status_code == 200
     assert [task["id"] for task in listed.json()] == [created.json()["id"]]

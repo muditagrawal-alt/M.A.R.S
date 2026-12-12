@@ -33,7 +33,7 @@ import {
 } from '@phosphor-icons/react'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { cancelMarsTask, createMarsTask, generateMarsResponse, getMarsHealth, getMarsModelStatus, getMarsTasks, subscribeToMarsEvents, toUiTask, type ApiModelStatus } from './api'
+import { cancelMarsTask, createMarsTask, generateMarsResponse, getMarsApprovals, getMarsCapabilities, getMarsHealth, getMarsIntegrations, getMarsLogs, getMarsModelStatus, getMarsTasks, subscribeToMarsEvents, toUiTask, type ApiModelStatus, type ApiRegistry } from './api'
 
 type PageKey = 'overview' | 'voice' | 'activity' | 'workspace' | 'integrations' | 'memory' | 'capabilities'
 type TaskStatus = 'Running' | 'Queued' | 'Complete' | 'Cancelled'
@@ -62,19 +62,15 @@ const navItems = [
 ]
 
 const integrationNames = ['Google Calendar', 'Gmail', 'Slack', 'GitHub', 'Framer', 'Discord']
-const capabilityNames = [
-  { name: 'Voice input', group: 'Experience', detail: 'Speech recognition is available when supported by the host webview.' },
-  { name: 'Task activity', group: 'Experience', detail: 'The local API stores task requests and streams task-created events. Execution requires the Supervisor service.' },
-  { name: 'Workspace files', group: 'System access', detail: 'Scoped filesystem access will be provided by the native helper.' },
-  { name: 'Research', group: 'Intelligence', detail: 'Search and source verification connect in a later plane.' },
-  { name: 'Application integrations', group: 'Integrations', detail: 'Connectors are not configured in this preview.' },
-]
-
 function App() {
   const [page, setPage] = useState<PageKey>('overview')
   const [tasks, setTasks] = useState<Task[]>([])
   const [apiState, setApiState] = useState<'checking' | 'connected' | 'offline'>('checking')
   const [modelStatus, setModelStatus] = useState<ApiModelStatus | null>(null)
+  const [capabilityRegistry, setCapabilityRegistry] = useState<ApiRegistry | null>(null)
+  const [integrationRegistry, setIntegrationRegistry] = useState<ApiRegistry | null>(null)
+  const [approvalRegistry, setApprovalRegistry] = useState<ApiRegistry | null>(null)
+  const [activityLogMessage, setActivityLogMessage] = useState('Task and execution history is unavailable while the local API is offline.')
   const [commandText, setCommandText] = useState('')
   const [isListening, setIsListening] = useState(false)
   const [isResponding, setIsResponding] = useState(false)
@@ -187,14 +183,22 @@ function App() {
     const refreshTasks = async () => {
       try {
         await getMarsHealth()
-        const [remoteTasks, remoteModelStatus] = await Promise.all([
+        const [remoteTasks, remoteModelStatus, remoteCapabilities, remoteIntegrations, remoteApprovals, recentLogs] = await Promise.all([
           getMarsTasks(),
           getMarsModelStatus().catch(() => null),
+          getMarsCapabilities().catch(() => null),
+          getMarsIntegrations().catch(() => null),
+          getMarsApprovals().catch(() => null),
+          getMarsLogs(50).catch(() => null),
         ])
         if (!active) return
         setApiState('connected')
         setTasks(remoteTasks.map(toUiTask))
         setModelStatus(remoteModelStatus)
+        setCapabilityRegistry(remoteCapabilities)
+        setIntegrationRegistry(remoteIntegrations)
+        setApprovalRegistry(remoteApprovals)
+        setActivityLogMessage(recentLogs?.message ?? 'Saved task history is available; tool execution logs are not connected.')
         if (!eventsStarted) {
           socket = subscribeToMarsEvents(() => { void refreshTasks() })
           eventsStarted = true
@@ -203,6 +207,10 @@ function App() {
         if (active) {
           setApiState('offline')
           setModelStatus(null)
+          setCapabilityRegistry(null)
+          setIntegrationRegistry(null)
+          setApprovalRegistry(null)
+          setActivityLogMessage('Task and execution history is unavailable while the local API is offline.')
         }
       }
     }
@@ -239,7 +247,7 @@ function App() {
         title,
         detail: 'Added to the local preview queue. No execution service is connected.',
         status: 'Queued',
-        agent: 'Supervisor',
+        agent: 'Not assigned',
         time: 'Just now',
       }
       setTasks((current) => [nextTask, ...current])
@@ -489,11 +497,11 @@ function App() {
             onClearHistory={() => setConversations([])}
             onRemoveEntry={(id) => setConversations((current) => current.filter((entry) => entry.id !== id))}
           />}
-          {page === 'activity' && <ActivityScreen tasks={tasks} onToast={notify} onCancelTask={cancelQueuedTask} apiState={apiState} />}
+          {page === 'activity' && <ActivityScreen tasks={tasks} onToast={notify} onCancelTask={cancelQueuedTask} apiState={apiState} logMessage={activityLogMessage} approvals={approvalRegistry} />}
           {page === 'workspace' && <WorkspaceScreen onNavigate={setPage} />}
-          {page === 'integrations' && <IntegrationsScreen onToast={notify} modelStatus={modelStatus} apiState={apiState} />}
+          {page === 'integrations' && <IntegrationsScreen onToast={notify} modelStatus={modelStatus} apiState={apiState} registry={integrationRegistry} />}
           {page === 'memory' && <MemoryScreen memories={memories} onSave={saveMemory} onRemove={removeMemory} />}
-          {page === 'capabilities' && <CapabilitiesScreen onToast={notify} />}
+          {page === 'capabilities' && <CapabilitiesScreen onToast={notify} registry={capabilityRegistry} />}
           <footer className="page-footer"><span>{apiState === 'connected' ? 'Local API connected · task execution services are not connected' : 'Local preview data · no services connected'}</span><span>M.A.R.S Experience Plane</span></footer>
         </div>
       </main>
@@ -750,7 +758,7 @@ function TaskCard({ task }: { task: Task }) {
   )
 }
 
-function ActivityScreen({ tasks, onToast, onCancelTask, apiState }: { tasks: Task[]; onToast: (message: string) => void; onCancelTask: (task: Task) => void; apiState: 'checking' | 'connected' | 'offline' }) {
+function ActivityScreen({ tasks, onToast, onCancelTask, apiState, logMessage, approvals }: { tasks: Task[]; onToast: (message: string) => void; onCancelTask: (task: Task) => void; apiState: 'checking' | 'connected' | 'offline'; logMessage: string; approvals: ApiRegistry | null }) {
   const [filter, setFilter] = useState<'All' | TaskStatus>('All')
   const visibleTasks = filter === 'All' ? tasks : tasks.filter((task) => task.status === filter)
   return (
@@ -762,6 +770,7 @@ function ActivityScreen({ tasks, onToast, onCancelTask, apiState }: { tasks: Tas
         </div>
         <span className="preview-note"><i className="status-dot" />{apiState === 'connected' ? 'Live task data' : 'Local preview'}</span>
       </div>
+      <p className="activity-data-note">{logMessage}</p>
       <section className="activity-list">
         {visibleTasks.map((task, index) => <div className="activity-row" key={task.id}>
           <div className={'activity-marker ' + task.status.toLowerCase()}>{task.status === 'Complete' ? <Check size={14} weight="bold" /> : task.status === 'Cancelled' ? <X size={14} /> : task.status === 'Running' ? <span /> : <Clock size={14} />}</div>
@@ -773,7 +782,7 @@ function ActivityScreen({ tasks, onToast, onCancelTask, apiState }: { tasks: Tas
         </div>)}
         {!visibleTasks.length && <EmptyState title="Nothing in this filter" detail="New task activity will appear here." />}
       </section>
-      <section className="approval-empty content-section"><div className="approval-symbol"><ShieldCheck size={20} /></div><div><h2>No approvals waiting</h2><p>M.A.R.S will ask before it sends, publishes, installs, or makes other consequential changes.</p></div><span className="approval-count">00</span></section>
+      <section className="approval-empty content-section"><div className="approval-symbol"><ShieldCheck size={20} /></div><div><h2>{approvals?.state === 'not_connected' ? 'Approval workflow not connected' : approvals ? 'No approvals waiting' : 'Approval status unavailable'}</h2><p>{approvals?.message ?? 'Start the local API to check the approval service.'}</p></div><span className="approval-count">{approvals ? String(approvals.items.length).padStart(2, '0') : '—'}</span></section>
     </div>
   )
 }
@@ -793,7 +802,7 @@ function WorkspaceScreen({ onNavigate }: { onNavigate: (page: PageKey) => void }
   )
 }
 
-function IntegrationsScreen({ onToast, modelStatus, apiState }: { onToast: (message: string) => void; modelStatus: ApiModelStatus | null; apiState: 'checking' | 'connected' | 'offline' }) {
+function IntegrationsScreen({ onToast, modelStatus, apiState, registry }: { onToast: (message: string) => void; modelStatus: ApiModelStatus | null; apiState: 'checking' | 'connected' | 'offline'; registry: ApiRegistry | null }) {
   return (
     <div className="screen">
       <PageHeading eyebrow="SYSTEM INTEGRATIONS" title="Connected tools" description="M.A.R.S checks its registered capabilities before planning work. Nothing is connected in this preview." />
@@ -809,7 +818,7 @@ function IntegrationsScreen({ onToast, modelStatus, apiState }: { onToast: (mess
           })}</div>
         </> : <div className="provider-unavailable">{apiState === 'connected' ? 'Provider status could not be loaded from the local API.' : 'Start the local API to see configured providers and usage.'}</div>}
       </section>
-      <div className="integration-intro"><div className="integration-intro-icon"><GearSix size={21} /></div><div><strong>One permissioned connection layer.</strong><p>Official APIs and supported connectors will be registered here with their scopes, health, and risk level.</p></div><span className="integration-zero">00 <small>CONNECTED</small></span></div>
+      <div className="integration-intro"><div className="integration-intro-icon"><GearSix size={21} /></div><div><strong>One permissioned connection layer.</strong><p>{registry?.message ?? 'Integration status is unavailable until the local API connects.'} Official APIs and supported connectors will show their scopes, health, and risk level here.</p></div><span className="integration-zero">{registry ? String(registry.items.length).padStart(2, '0') : '—'} <small>CONNECTED</small></span></div>
       <div className="integration-list">
         {integrationNames.map((name, index) => <article className="integration-row" key={name}>
           <div className={'integration-brand brand-' + index}>{integrationIcon(index)}</div>
@@ -870,13 +879,15 @@ function MemoryScreen({ memories, onSave, onRemove }: { memories: MemoryEntry[];
   )
 }
 
-function CapabilitiesScreen({ onToast }: { onToast: (message: string) => void }) {
+function CapabilitiesScreen({ onToast, registry }: { onToast: (message: string) => void; registry: ApiRegistry | null }) {
   return (
     <div className="screen">
-      <PageHeading eyebrow="CAPABILITY REGISTRY" title="What M.A.R.S can do" description="Capabilities are discovered from registered tools, permissions, agents, and system resources." action={{ label: 'Review integrations', onClick: () => onToast('Integration setup is planned for a later build phase.') }} />
-      <div className="capability-overview"><div className="capability-overview-mark"><Lightning size={20} /></div><div><strong>Capability discovery comes before execution.</strong><p>M.A.R.S will check what is available, identify gaps, and ask before installing or authorising extensions.</p></div><span className="registry-state">PREVIEW REGISTRY</span></div>
+      <PageHeading eyebrow="CAPABILITY REGISTRY" title="What M.A.R.S can do" description="Current service readiness from the local API. A listed capability does not grant permission or trigger execution." action={{ label: 'Review integrations', onClick: () => onToast('No application connectors are registered yet.') }} />
+      <div className="capability-overview"><div className="capability-overview-mark"><Lightning size={20} /></div><div><strong>Capability status is informational.</strong><p>{registry?.message ?? 'Connect the local API to load the current capability registry.'}</p></div><span className="registry-state">{registry?.state.toUpperCase() ?? 'UNAVAILABLE'}</span></div>
       <section className="capability-list">
-        {capabilityNames.map((capability, index) => <article className="capability-row" key={capability.name}><div className={'capability-number number-' + index}>{String(index + 1).padStart(2, '0')}</div><div className="capability-copy"><span>{capability.group}</span><h2>{capability.name}</h2><p>{capability.detail}</p></div><span className={'capability-state ' + (index === 0 || index === 1 ? 'partial' : 'unavailable')}><i />{index === 0 ? 'Host dependent' : index === 1 ? 'Preview only' : 'Not available'}</span><button className="capability-more" aria-label={'More about ' + capability.name} onClick={() => onToast(capability.detail)}><ArrowUpRight size={17} /></button></article>)}
+        {registry?.items.map((capability, index) => <article className="capability-row" key={capability.name}><div className={'capability-number number-' + (index % 4 + 1)}>{String(index + 1).padStart(2, '0')}</div><div className="capability-copy"><span>SYSTEM STATUS</span><h2>{capability.name}</h2><p>{capability.detail}</p></div><span className={'capability-state ' + (capability.status === 'available' || capability.status === 'enabled' ? 'partial' : 'unavailable')}><i />{capability.status.replaceAll('_', ' ')}</span><button className="capability-more" aria-label={'More about ' + capability.name} onClick={() => onToast(capability.detail)}><ArrowUpRight size={17} /></button></article>)}
+        {registry && !registry.items.length && <EmptyState title="No capabilities registered" detail={registry.message} />}
+        {!registry && <EmptyState title="Capability status unavailable" detail="Start the local API and refresh to load the current registry." />}
       </section>
       <div className="capability-principle"><div className="principle-icon"><ShieldCheck size={20} /></div><div><strong>Models can recommend an action. Only policy can authorise one.</strong><p>The capability registry and policy engine remain separate from model reasoning.</p></div></div>
     </div>

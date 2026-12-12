@@ -43,6 +43,11 @@ export type ApiGeneration = {
   created_at: string
 }
 
+export type ApiRegistryItem = { name: string; status: string; detail: string }
+export type ApiRegistry = { state: 'ready' | 'partial' | 'not_connected'; message: string; items: ApiRegistryItem[] }
+export type ApiTaskLog = { id: string; title: string; status: string; detail: string; created_at: string }
+export type ApiTaskLogStatus = { message: string; items: ApiTaskLog[] }
+
 const apiBaseUrl = (import.meta.env?.VITE_MARS_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '')
 
 function websocketUrl() {
@@ -75,6 +80,22 @@ export function getMarsTasks() {
 
 export function getMarsModelStatus() {
   return apiFetch<ApiModelStatus>('/api/v1/models')
+}
+
+export function getMarsCapabilities() {
+  return apiFetch<ApiRegistry>('/api/v1/capabilities')
+}
+
+export function getMarsIntegrations() {
+  return apiFetch<ApiRegistry>('/api/v1/integrations')
+}
+
+export function getMarsApprovals() {
+  return apiFetch<ApiRegistry>('/api/v1/approvals')
+}
+
+export function getMarsLogs(limit = 50) {
+  return apiFetch<ApiTaskLogStatus>(`/api/v1/logs?limit=${limit}`)
 }
 
 export function generateMarsResponse(
