@@ -33,7 +33,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { cancelMarsTask, createMarsTask, getMarsHealth, getMarsModelStatus, getMarsTasks, subscribeToMarsEvents, toUiTask, type ApiModelStatus } from './api'
 
-type PageKey = 'overview' | 'activity' | 'workspace' | 'integrations' | 'memory' | 'capabilities'
+type PageKey = 'overview' | 'voice' | 'activity' | 'workspace' | 'integrations' | 'memory' | 'capabilities'
 type TaskStatus = 'Running' | 'Queued' | 'Complete' | 'Cancelled'
 type Task = {
   id: string
@@ -46,10 +46,12 @@ type Task = {
 }
 
 type MemoryEntry = { id: string; text: string }
+type ConversationEntry = { id: string; text: string; source: 'voice' | 'text'; createdAt: string }
 type VoiceTranscriptPayload = { transcript: string; is_final: boolean }
 
 const navItems = [
   { id: 'overview' as const, label: 'Overview', icon: SquaresFour },
+  { id: 'voice' as const, label: 'Voice', icon: Waveform },
   { id: 'activity' as const, label: 'Activity', icon: Pulse },
   { id: 'workspace' as const, label: 'Workspace', icon: FolderOpen },
   { id: 'integrations' as const, label: 'Integrations', icon: GearSix },
@@ -101,6 +103,13 @@ function App() {
   const [modelStatus, setModelStatus] = useState<ApiModelStatus | null>(null)
   const [commandText, setCommandText] = useState('')
   const [isListening, setIsListening] = useState(false)
+  const [speechLocale, setSpeechLocale] = useState(() => {
+    try {
+      return localStorage.getItem('mars-experience-speech-locale-v1') || navigator.language || 'en-US'
+    } catch {
+      return navigator.language || 'en-US'
+    }
+  })
   const [toast, setToast] = useState('')
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchTerm, setSearchTerm] = useState('')
@@ -112,9 +121,18 @@ function App() {
       return []
     }
   })
+  const [conversations, setConversations] = useState<ConversationEntry[]>(() => {
+    try {
+      const saved = localStorage.getItem('mars-experience-conversations-v1')
+      return saved ? (JSON.parse(saved) as ConversationEntry[]) : []
+    } catch {
+      return []
+    }
+  })
   const recognitionRef = useRef<MarsSpeechApi | null>(null)
   const nativeVoiceUnlistenRef = useRef<(() => void) | null>(null)
   const nativeVoiceActiveRef = useRef(false)
+  const inputSourceRef = useRef<'voice' | 'text'>('text')
 
   const notify = (message: string) => {
     setToast(message)
@@ -128,6 +146,43 @@ function App() {
       notify('This webview could not save local preferences.')
     }
   }, [memories])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('mars-experience-conversations-v1', JSON.stringify(conversations))
+    } catch {
+      notify('This webview could not save voice history.')
+    }
+  }, [conversations])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('mars-experience-speech-locale-v1', speechLocale)
+    } catch {
+      notify('This webview could not save speech settings.')
+    }
+  }, [speechLocale])
+
+  const updateTypedCommand = (value: string) => {
+    inputSourceRef.current = 'text'
+    setCommandText(value)
+  }
+
+  const updateVoiceTranscript = (value: string) => {
+    inputSourceRef.current = 'voice'
+    setCommandText(value)
+  }
+
+  const saveConversationEntry = (text: string) => {
+    const entry: ConversationEntry = {
+      id: crypto.randomUUID(),
+      text,
+      source: inputSourceRef.current,
+      createdAt: new Date().toISOString(),
+    }
+    setConversations((current) => [entry, ...current].slice(0, 100))
+    inputSourceRef.current = 'text'
+  }
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -192,6 +247,7 @@ function App() {
       try {
         const savedTask = await createMarsTask(title)
         setTasks((current) => [toUiTask(savedTask), ...current])
+        saveConversationEntry(title)
         setCommandText('')
         notify('Request saved locally. Execution services are not connected yet.')
       } catch {
@@ -200,6 +256,7 @@ function App() {
         return
       }
     } else {
+      saveConversationEntry(title)
       const nextTask: Task = {
         id: 'PREVIEW-' + String(Date.now()).slice(-4),
         title,
@@ -230,7 +287,7 @@ function App() {
       if (nativeVoiceActiveRef.current) {
         try {
           const finalTranscript = await invoke<string>('stop_voice_recognition')
-          if (finalTranscript.trim()) setCommandText(finalTranscript)
+          if (finalTranscript.trim()) updateVoiceTranscript(finalTranscript)
         } catch {
           notify('Native voice input could not stop cleanly.')
         }
@@ -249,9 +306,9 @@ function App() {
       let unlisten: (() => void) | undefined
       try {
         unlisten = await listen<VoiceTranscriptPayload>('mars-voice-transcript', (event) => {
-          setCommandText(event.payload.transcript)
+          updateVoiceTranscript(event.payload.transcript)
         })
-        await invoke('start_voice_recognition', { locale: navigator.language })
+        await invoke('start_voice_recognition', { locale: speechLocale })
         nativeVoiceUnlistenRef.current = unlisten
         nativeVoiceActiveRef.current = true
         setIsListening(true)
@@ -270,11 +327,11 @@ function App() {
       return
     }
     const recognition = new SpeechApi()
-    recognition.lang = navigator.language || 'en-US'
+    recognition.lang = speechLocale
     recognition.interimResults = true
     recognition.onresult = (event) => {
       const spoken = event.results[event.results.length - 1]?.[0]?.transcript
-      if (spoken) setCommandText(spoken)
+      if (spoken) updateVoiceTranscript(spoken)
     }
     recognition.onerror = () => {
       setIsListening(false)
@@ -374,7 +431,7 @@ function App() {
             <OverviewScreen
               tasks={tasks}
               commandText={commandText}
-              setCommandText={setCommandText}
+              setCommandText={updateTypedCommand}
               isListening={isListening}
               toggleListening={toggleListening}
               submitCommand={submitCommand}
@@ -383,6 +440,18 @@ function App() {
               modelStatus={modelStatus}
             />
           )}
+          {page === 'voice' && <VoiceScreen
+            entries={conversations}
+            commandText={commandText}
+            isListening={isListening}
+            locale={speechLocale}
+            draftSource={inputSourceRef.current}
+            onLocaleChange={setSpeechLocale}
+            onToggleListening={toggleListening}
+            onUseRequest={(text, source) => { inputSourceRef.current = source; setCommandText(text); setPage('overview') }}
+            onClearHistory={() => setConversations([])}
+            onRemoveEntry={(id) => setConversations((current) => current.filter((entry) => entry.id !== id))}
+          />}
           {page === 'activity' && <ActivityScreen tasks={tasks} onToast={notify} onCancelTask={cancelQueuedTask} apiState={apiState} />}
           {page === 'workspace' && <WorkspaceScreen onNavigate={setPage} />}
           {page === 'integrations' && <IntegrationsScreen onToast={notify} modelStatus={modelStatus} apiState={apiState} />}
@@ -541,6 +610,75 @@ function OverviewScreen({
           <button className="circle-arrow" onClick={() => onNavigate('memory')} aria-label="Open memory"><ArrowRight size={17} /></button>
         </section>
         <section className="principle-note"><span className="principle-line" /><p>Every consequential action waits for your approval.</p><span className="principle-caption">USER CONTROL · ALWAYS</span></section>
+      </div>
+    </div>
+  )
+}
+
+function VoiceScreen({
+  entries,
+  commandText,
+  isListening,
+  locale,
+  draftSource,
+  onLocaleChange,
+  onToggleListening,
+  onUseRequest,
+  onClearHistory,
+  onRemoveEntry,
+}: {
+  entries: ConversationEntry[]
+  commandText: string
+  isListening: boolean
+  locale: string
+  draftSource: 'voice' | 'text'
+  onLocaleChange: (locale: string) => void
+  onToggleListening: () => void
+  onUseRequest: (text: string, source: 'voice' | 'text') => void
+  onClearHistory: () => void
+  onRemoveEntry: (id: string) => void
+}) {
+  const knownLocales = [
+    ['en-US', 'English (United States)'],
+    ['en-IN', 'English (India)'],
+    ['hi-IN', 'Hindi (India)'],
+    ['en-GB', 'English (United Kingdom)'],
+    ['es-ES', 'Spanish (Spain)'],
+    ['fr-FR', 'French (France)'],
+  ]
+
+  return (
+    <div className="screen voice-screen">
+      <PageHeading eyebrow="VOICE CENTRE" title="Speak, then review." description="Capture a request with your device's speech recognizer. Nothing is submitted until you review and send it." />
+      <div className="voice-centre-grid">
+        <section className="voice-control-card content-section">
+          <div className="voice-state-line">
+            <span className={'voice-state-mark' + (isListening ? ' listening' : '')}><Waveform size={19} /></span>
+            <div><strong>{isListening ? 'Listening' : 'Ready for speech'}</strong><span>{isListening ? 'Speak naturally, then stop listening.' : 'Speech recognition runs on the current host.'}</span></div>
+            <span className={'voice-state-dot' + (isListening ? ' active' : '')} />
+          </div>
+          <button className={'voice-start-button' + (isListening ? ' active' : '')} onClick={onToggleListening}>
+            <Microphone size={18} />{isListening ? 'Stop listening' : 'Start listening'}
+          </button>
+          <label className="speech-locale-control"><span>Speech language</span><select value={locale} onChange={(event) => onLocaleChange(event.target.value)}>
+            {knownLocales.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            {!knownLocales.some(([value]) => value === locale) && <option value={locale}>{locale}</option>}
+          </select></label>
+          <div className="voice-draft">
+            <span className="voice-draft-label">CURRENT DRAFT</span>
+            <p>{commandText || 'Your transcript will appear here while you speak.'}</p>
+            {commandText && <button onClick={() => onUseRequest(commandText, draftSource)}>Review request<ArrowRight size={14} /></button>}
+          </div>
+          <p className="voice-local-note"><ShieldCheck size={15} />This history stays in this webview on this device. Speech availability depends on the operating system and selected language.</p>
+        </section>
+        <section className="voice-history content-section">
+          <div className="section-heading"><div><h2>Conversation history</h2><p>Submitted requests, newest first</p></div>{entries.length > 0 && <button className="text-link" onClick={onClearHistory}>Clear history</button>}</div>
+          {entries.length ? <div className="voice-history-list">{entries.map((entry) => <article className="voice-history-item" key={entry.id}>
+            <div className="voice-history-meta"><span>{entry.source === 'voice' ? 'VOICE REQUEST' : 'TEXT REQUEST'}</span><time dateTime={entry.createdAt}>{new Date(entry.createdAt).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</time></div>
+            <p>{entry.text}</p>
+            <div className="voice-history-actions"><button onClick={() => onUseRequest(entry.text, entry.source)}>Use again<ArrowRight size={13} /></button><button aria-label="Remove from conversation history" onClick={() => onRemoveEntry(entry.id)}><X size={15} /></button></div>
+          </article>)}</div> : <EmptyState title="No conversation history yet" detail="Requests you submit from voice or text will appear here. You can remove individual items or clear the full history." />}
+        </section>
       </div>
     </div>
   )
