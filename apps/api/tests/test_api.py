@@ -8,6 +8,7 @@ from urllib.error import HTTPError
 from google import genai
 from fastapi.testclient import TestClient
 import pytest
+from starlette.websockets import WebSocketDisconnect
 
 from mars_api import main
 from mars_api import models as model_adapters
@@ -212,6 +213,36 @@ def test_remote_http_api_requires_a_bearer_token_and_keeps_loopback_access(tmp_p
     assert authorized.status_code == 200
     assert local.status_code == 200
     assert "test-remote-token" not in authorized.text
+
+
+def test_tailscale_serve_proxy_requires_bearer_token_even_when_upstream_is_loopback(tmp_path, monkeypatch):
+    monkeypatch.setenv("MARS_REMOTE_API_TOKEN", "test-remote-token")
+    with make_client(tmp_path, monkeypatch, ("127.0.0.1", 50000)) as proxied_client:
+        missing = proxied_client.get("/health", headers={"Tailscale-User-Login": "user@example.com"})
+        authorized = proxied_client.get(
+            "/health",
+            headers={
+                "Tailscale-User-Login": "user@example.com",
+                "Authorization": "Bearer test-remote-token",
+            },
+        )
+        with pytest.raises(WebSocketDisconnect) as websocket_missing:
+            with proxied_client.websocket_connect(
+                "/ws", headers={"Tailscale-User-Login": "user@example.com"}
+            ):
+                pass
+        with proxied_client.websocket_connect(
+            "/ws",
+            headers={
+                "Tailscale-User-Login": "user@example.com",
+                "Authorization": "Bearer test-remote-token",
+            },
+        ):
+            pass
+
+    assert missing.status_code == 401
+    assert authorized.status_code == 200
+    assert websocket_missing.value.code == 4401
 
 
 def test_dev_launcher_rejects_non_tailscale_remote_binds_and_missing_tokens(monkeypatch):

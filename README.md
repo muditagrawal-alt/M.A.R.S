@@ -22,7 +22,7 @@ Start the desktop web preview in another terminal:
 npm run dev
 ```
 
-The API binds to `127.0.0.1` by default and stores tasks and project records in `data/mars-experience.sqlite3`. It only saves tasks; the Supervisor and execution services are not connected yet. Workspace projects can be created and archived locally; files and project-specific memories are not connected yet. For private mobile access, set `MARS_REMOTE_API_HOST` to the Mac's Tailscale IPv4 address in `100.64.0.0/10` and set a long random `MARS_REMOTE_API_TOKEN`. The dev launcher then listens on both loopback and that single Tailscale address; non-loopback HTTP and WebSocket requests require the bearer token. Traffic to the Tailscale address is carried inside Tailscale's encrypted network. The launcher rejects non-Tailscale remote addresses and will not bind to every network interface.
+The API binds to `127.0.0.1` by default and stores tasks and project records in `data/mars-experience.sqlite3`. It only saves tasks; the Supervisor and execution services are not connected yet. Workspace projects can be created and archived locally; files and project-specific memories are not connected yet. For private mobile access, use Tailscale Serve to expose the local API over HTTPS and set `MARS_REMOTE_API_TOKEN`. The API requires that bearer token for direct Tailscale connections and for requests carrying Tailscale Serve identity headers, including requests that Serve proxies to localhost. An optional direct Tailscale IPv4 listener is also supported with `MARS_REMOTE_API_HOST` in `100.64.0.0/10`; the dev launcher requires a bearer token and rejects other remote addresses.
 
 To use the command-line interface, run `npm run cli -- status`, `npm run cli -- doctor`, `npm run cli -- models status`, `npm run cli -- agent list`, `npm run cli -- capability list`, `npm run cli -- integration list`, `npm run cli -- approval list`, `npm run cli -- logs`, `npm run cli -- task list`, `npm run cli -- task inspect <task-id>`, `npm run cli -- task add "Review this project"`, or `npm run cli -- task cancel <task-id>`. The agent, integration, and approval commands report the current disconnected state. `logs` shows saved task history; execution and tool logs are not available yet. For the private remote API, set `MARS_API_BASE_URL` to its Tailscale URL and `MARS_API_TOKEN` to the same bearer token configured on the host. Keep the token in your shell environment or a local secret manager.
 
@@ -38,14 +38,13 @@ The native app requires the Rust toolchain and the platform build prerequisites 
 
 Install the mobile dependencies with `npm --prefix apps/mobile install`, then start Expo with `npm run mobile:start`. Use the Expo Go app or a development build to open the project on iOS or Android. The client stores the host URL and remote token with Expo SecureStore, lists tasks, submits requests, cancels queued tasks, and attaches images or documents to requests. Attachments are limited to five files per request and 15 MB per file, validated by the host, and stored locally on the Mac. They are not sent to a model automatically.
 
-For private remote access, install Tailscale on the Mac and phone and sign both into the same tailnet. Find the Mac's Tailscale IPv4 address, then add it to `.env.local`:
+For private remote access, install Tailscale on the Mac and phone and sign both into the same tailnet. Add a long random token to `.env.local`:
 
 ```env
-MARS_REMOTE_API_HOST=100.x.x.x
 MARS_REMOTE_API_TOKEN=your-random-token
 ```
 
-Generate a token locally with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. Keep the API's normal local listener on `127.0.0.1`; the dev launcher adds a second listener on the configured Tailscale address and requires the token on non-loopback requests. Enter `http://100.x.x.x:8000` and the same token in the mobile app. The host must be in Tailscale's `100.64.0.0/10` range. The remote listener is disabled until both values are set.
+Generate the token locally with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. Start the API, then run `tailscale serve 8000` on the Mac. Tailscale Serve prints an HTTPS URL ending in `.ts.net`; enter that URL and the same token in the mobile app. Both devices must be online in the same tailnet. The mobile app requires HTTPS for this remote URL. For a direct Tailscale IPv4 listener instead, also set `MARS_REMOTE_API_HOST` to the Mac's address in `100.64.0.0/10`; that direct endpoint is intended for trusted CLI use, while the mobile client requires the HTTPS Serve URL.
 
 The mobile client currently supports task review, request submission, queued cancellation, and file or image attachments. Approval notifications, mobile voice, remote Mac controls, and running-task cancellation need later Plane One and execution-service work.
 

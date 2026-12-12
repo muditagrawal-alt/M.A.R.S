@@ -51,6 +51,10 @@ function isTailscaleIpv4(host: string) {
     && octets[1] <= 127
 }
 
+function isTailscaleMagicDnsHost(host: string) {
+  return host.endsWith('.ts.net') && host.split('.').every((label) => /^[a-z0-9-]+$/.test(label))
+}
+
 function validateApiUrl(value: string) {
   let parsed: URL
   try {
@@ -66,10 +70,12 @@ function validateApiUrl(value: string) {
   const host = parsed.hostname.toLowerCase()
   const isLoopback = ['localhost', '127.0.0.1', '10.0.2.2'].includes(host)
   const isTailnetIp = isTailscaleIpv4(host)
-  if (!isLoopback && !isTailnetIp) {
-    throw new Error('Use the Mac’s Tailscale IPv4 address or localhost for simulator development.')
+  const isTailnetHttpsHost = isTailscaleMagicDnsHost(host)
+  if (!isLoopback && !isTailnetHttpsHost && !isTailnetIp) {
+    throw new Error('Use the Mac’s Tailscale HTTPS URL ending in .ts.net, or localhost for simulator development.')
   }
-  if (isTailnetIp && parsed.protocol !== 'http:') throw new Error('Use the Tailscale IPv4 address over HTTP inside the private tailnet.')
+  if (isTailnetIp) throw new Error('Use the Mac’s HTTPS URL ending in .ts.net for mobile connections.')
+  if (isTailnetHttpsHost && parsed.protocol !== 'https:') throw new Error('Use the Tailscale .ts.net URL over HTTPS.')
   return parsed.toString().replace(/\/$/, '')
 }
 

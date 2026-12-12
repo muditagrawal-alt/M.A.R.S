@@ -257,8 +257,15 @@ def is_loopback_host(host: str | None) -> bool:
         return host in {"localhost", "testclient"}
 
 
-def remote_request_is_authorized(host: str | None, authorization: str | None) -> bool:
-    if is_loopback_host(host):
+def remote_request_is_authorized(
+    host: str | None,
+    authorization: str | None,
+    tailscale_identity_present: bool = False,
+) -> bool:
+    # Tailscale Serve terminates HTTPS and proxies to this loopback service.
+    # Its identity headers are stripped from incoming requests and added by
+    # Serve, so they distinguish proxied remote traffic from local desktop use.
+    if is_loopback_host(host) and not tailscale_identity_present:
         return True
     expected_token = os.getenv("MARS_REMOTE_API_TOKEN", "").strip()
     if not expected_token or not authorization:
@@ -300,7 +307,8 @@ app.add_middleware(
 async def authorize_remote_http(request: Request, call_next):
     host = request.client.host if request.client else None
     authorization = request.headers.get("Authorization")
-    if not remote_request_is_authorized(host, authorization):
+    tailscale_identity_present = bool(request.headers.get("Tailscale-User-Login"))
+    if not remote_request_is_authorized(host, authorization, tailscale_identity_present):
         token_configured = bool(os.getenv("MARS_REMOTE_API_TOKEN", "").strip())
         return JSONResponse(
             status_code=401 if token_configured else 403,
@@ -363,10 +371,7 @@ def list_agents() -> RegistryStatus:
 
 @app.get("/api/v1/capabilities", response_model=RegistryStatus)
 def list_capabilities() -> RegistryStatus:
-    remote_configured = bool(
-        os.getenv("MARS_REMOTE_API_HOST", "").strip()
-        and os.getenv("MARS_REMOTE_API_TOKEN", "").strip()
-    )
+    remote_token_configured = bool(os.getenv("MARS_REMOTE_API_TOKEN", "").strip())
     return RegistryStatus(
         state="partial",
         message="This registry reports current service capabilities; it does not authorize actions.",
@@ -379,8 +384,12 @@ def list_capabilities() -> RegistryStatus:
             },
             {
                 "name": "Private remote API",
-                "status": "enabled" if remote_configured else "disabled",
-                "detail": "Tailscale listener and bearer token configuration.",
+                "status": "enabled" if remote_token_configured else "disabled",
+                "detail": (
+                    "Bearer authentication is configured; use Tailscale Serve for HTTPS mobile access."
+                    if remote_token_configured
+                    else "Set MARS_REMOTE_API_TOKEN before exposing the API through Tailscale."
+                ),
             },
             {"name": "Task execution", "status": "not_connected", "detail": "Saved requests are not executed."},
             {"name": "Application integrations", "status": "not_connected", "detail": "No external application connectors are registered."},
@@ -743,7 +752,10 @@ async def cancel_task(task_id: str) -> TaskRecord:
 @app.websocket("/ws")
 async def websocket_events(socket: WebSocket) -> None:
     host = socket.client.host if socket.client else None
-    if not remote_request_is_authorized(host, socket.headers.get("Authorization")):
+    tailscale_identity_present = bool(socket.headers.get("Tailscale-User-Login"))
+    if not remote_request_is_authorized(
+        host, socket.headers.get("Authorization"), tailscale_identity_present
+    ):
         await socket.close(code=4401, reason="Authentication required.")
         return
     await event_hub.connect(socket)
