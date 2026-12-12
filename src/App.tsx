@@ -29,6 +29,8 @@ import {
   Waveform,
   X,
 } from '@phosphor-icons/react'
+import { invoke, isTauri } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { createMarsTask, getMarsHealth, getMarsTasks, subscribeToMarsEvents, toUiTask } from './api'
 
 type PageKey = 'overview' | 'activity' | 'workspace' | 'integrations' | 'memory' | 'capabilities'
@@ -44,6 +46,7 @@ type Task = {
 }
 
 type MemoryEntry = { id: string; text: string }
+type VoiceTranscriptPayload = { transcript: string; is_final: boolean }
 
 const navItems = [
   { id: 'overview' as const, label: 'Overview', icon: SquaresFour },
@@ -109,6 +112,8 @@ function App() {
     }
   })
   const recognitionRef = useRef<MarsSpeechApi | null>(null)
+  const nativeVoiceUnlistenRef = useRef<(() => void) | null>(null)
+  const nativeVoiceActiveRef = useRef(false)
 
   const notify = (message: string) => {
     setToast(message)
@@ -135,7 +140,11 @@ function App() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
-  useEffect(() => () => recognitionRef.current?.stop(), [])
+  useEffect(() => () => {
+    recognitionRef.current?.stop()
+    nativeVoiceUnlistenRef.current?.()
+    if (nativeVoiceActiveRef.current) void invoke('stop_voice_recognition').catch(() => undefined)
+  }, [])
 
   useEffect(() => {
     let active = true
@@ -198,12 +207,44 @@ function App() {
     setPage('activity')
   }
 
-  const toggleListening = () => {
+  const toggleListening = async () => {
     if (isListening) {
-      recognitionRef.current?.stop()
+      if (nativeVoiceActiveRef.current) {
+        try {
+          const finalTranscript = await invoke<string>('stop_voice_recognition')
+          if (finalTranscript.trim()) setCommandText(finalTranscript)
+        } catch {
+          notify('Native voice input could not stop cleanly.')
+        }
+        nativeVoiceActiveRef.current = false
+        nativeVoiceUnlistenRef.current?.()
+        nativeVoiceUnlistenRef.current = null
+      } else {
+        recognitionRef.current?.stop()
+      }
       setIsListening(false)
       return
     }
+
+    const isMacTauri = isTauri() && /Macintosh|Mac OS X|MacIntel/i.test(navigator.userAgent + navigator.platform)
+    if (isMacTauri) {
+      let unlisten: (() => void) | undefined
+      try {
+        unlisten = await listen<VoiceTranscriptPayload>('mars-voice-transcript', (event) => {
+          setCommandText(event.payload.transcript)
+        })
+        await invoke('start_voice_recognition', { locale: navigator.language })
+        nativeVoiceUnlistenRef.current = unlisten
+        nativeVoiceActiveRef.current = true
+        setIsListening(true)
+      } catch (error) {
+        unlisten?.()
+        const detail = error instanceof Error ? error.message : String(error)
+        notify('Voice input could not start: ' + detail)
+      }
+      return
+    }
+
     const speechWindow = window as MarsWindow
     const SpeechApi = speechWindow.SpeechRecognition ?? speechWindow.webkitSpeechRecognition
     if (!SpeechApi) {
