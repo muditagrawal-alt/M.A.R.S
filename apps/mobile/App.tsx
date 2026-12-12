@@ -10,6 +10,7 @@ import {
   Text,
   TextInput,
   View,
+  type ScrollViewInstance,
 } from 'react-native'
 import Constants from 'expo-constants'
 import { StatusBar } from 'expo-status-bar'
@@ -221,6 +222,9 @@ export default function App() {
   const [voiceStatus, setVoiceStatus] = useState('')
   const [voiceLocale, setVoiceLocale] = useState<VoiceLocale>('en-IN')
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null)
+  const scrollViewRef = useRef<ScrollViewInstance | null>(null)
+  const approvalInboxOffsetRef = useRef(0)
+  const handledPushResponseRef = useRef<string | null>(null)
   const recognitionLocaleRef = useRef(voiceLocale)
   const approvalBaselineReadyRef = useRef(false)
   const seenApprovalIdsRef = useRef<Set<string>>(new Set())
@@ -353,6 +357,33 @@ export default function App() {
       setRefreshing(false)
     }
   }, [baseUrl, token, selectedProjectId, localAlertsEnabled, remotePushToken])
+
+  const openApprovalInboxFromPush = useCallback(async (response: Notifications.NotificationResponse) => {
+    const responseKey = `${response.notification.request.identifier}:${response.actionIdentifier}`
+    if (handledPushResponseRef.current === responseKey) return
+    handledPushResponseRef.current = responseKey
+    const data = response.notification.request.content.data
+    if (!data || data.type !== 'approval.pending') {
+      await Notifications.clearLastNotificationResponseAsync().catch(() => undefined)
+      return
+    }
+    setApprovalMessage('Opened from an approval alert. Refreshing requests…')
+    await refresh()
+    requestAnimationFrame(() => {
+      scrollViewRef.current?.scrollTo({ y: Math.max(0, approvalInboxOffsetRef.current - 16), animated: true })
+    })
+    await Notifications.clearLastNotificationResponseAsync().catch(() => undefined)
+  }, [refresh])
+
+  useEffect(() => {
+    const subscription = Notifications.addNotificationResponseReceivedListener((response) => {
+      void openApprovalInboxFromPush(response)
+    })
+    void Notifications.getLastNotificationResponseAsync().then((response) => {
+      if (response) void openApprovalInboxFromPush(response)
+    }).catch(() => undefined)
+    return () => subscription.remove()
+  }, [openApprovalInboxFromPush])
 
   useEffect(() => {
     if (!loaded || !baseUrl || !token) {
@@ -1020,6 +1051,7 @@ export default function App() {
       <StatusBar style="light" />
       <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.flex}>
         <ScrollView
+          ref={scrollViewRef}
           contentContainerStyle={styles.page}
           keyboardShouldPersistTaps="handled"
           refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void refresh()} tintColor="#c6d6b7" />}
@@ -1182,7 +1214,10 @@ export default function App() {
             </> : <View style={styles.projectMemoryEmpty}><Text style={styles.emptyTitle}>No projects on this host</Text><Text style={styles.emptyText}>Create a project in Workspace to keep its decisions and context together.</Text></View>}
           </View>
 
-          <View style={styles.sectionHeading}>
+          <View
+            style={styles.sectionHeading}
+            onLayout={(event) => { approvalInboxOffsetRef.current = event.nativeEvent.layout.y }}
+          >
             <View><Text style={styles.sectionTitle}>Approval inbox</Text><Text style={styles.sectionSubtitle}>{connected ? `${pendingApprovals.length} pending · refreshes with your host` : 'Connect your MARS host to load approvals'}</Text></View>
           </View>
           <View style={styles.card}>
