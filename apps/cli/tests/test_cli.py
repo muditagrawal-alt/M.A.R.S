@@ -25,6 +25,85 @@ def test_status_calls_local_health_endpoint(monkeypatch):
     assert calls == [("GET", "http://127.0.0.1:8000/health")]
 
 
+def test_agent_list_explains_that_agent_execution_is_not_connected(monkeypatch):
+    calls = []
+
+    def fake_request(method, url, **kwargs):
+        calls.append((method, url))
+        return response(method, url, {
+            "state": "not_connected",
+            "message": "No agent execution service is connected.",
+            "items": [],
+        })
+
+    monkeypatch.setattr(main.httpx, "request", fake_request)
+    result = runner.invoke(main.app, ["agent", "list"])
+
+    assert result.exit_code == 0
+    assert "No agent execution service is connected." in result.stdout
+    assert calls == [("GET", "http://127.0.0.1:8000/api/v1/agents")]
+
+
+def test_capability_list_displays_current_readiness(monkeypatch):
+    def fake_request(method, url, **kwargs):
+        return response(method, url, {
+            "state": "partial",
+            "message": "Registry is informational.",
+            "items": [
+                {"name": "Local task intake", "status": "available", "detail": "Requests are stored locally."},
+                {"name": "Task execution", "status": "not_connected", "detail": "Saved requests are not executed."},
+            ],
+        })
+
+    monkeypatch.setattr(main.httpx, "request", fake_request)
+    result = runner.invoke(main.app, ["capability", "list"])
+
+    assert result.exit_code == 0
+    assert "Local task intake" in result.stdout
+    assert "not_connected" in result.stdout
+    assert "Registry is informational." in result.stdout
+
+
+def test_integration_and_approval_lists_report_not_connected_state(monkeypatch):
+    def fake_request(method, url, **kwargs):
+        name = "integration" if url.endswith("integrations") else "approval"
+        return response(method, url, {
+            "state": "not_connected",
+            "message": f"No {name} service is connected.",
+            "items": [],
+        })
+
+    monkeypatch.setattr(main.httpx, "request", fake_request)
+    integrations = runner.invoke(main.app, ["integration", "list"])
+    approvals = runner.invoke(main.app, ["approval", "list"])
+
+    assert integrations.exit_code == 0
+    assert "No integration service is connected." in integrations.stdout
+    assert approvals.exit_code == 0
+    assert "No approval service is connected." in approvals.stdout
+
+
+def test_logs_displays_saved_tasks_and_missing_tool_log_boundary(monkeypatch):
+    def fake_request(method, url, **kwargs):
+        return response(method, url, {
+            "message": "Showing saved task history. Tool and execution logs are not available yet.",
+            "items": [{
+                "id": "TASK-1234ABCD",
+                "title": "Review the project brief",
+                "status": "queued",
+                "detail": "Saved locally.",
+                "created_at": "2026-12-12T10:00:00+00:00",
+            }],
+        })
+
+    monkeypatch.setattr(main.httpx, "request", fake_request)
+    result = runner.invoke(main.app, ["logs"])
+
+    assert result.exit_code == 0
+    assert "TASK-1234ABCD" in result.stdout
+    assert "Tool and execution logs are not available yet." in result.stdout
+
+
 def test_remote_api_token_is_sent_as_bearer_header_without_being_printed(monkeypatch):
     calls = []
 

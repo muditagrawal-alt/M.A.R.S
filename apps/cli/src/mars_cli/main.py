@@ -10,8 +10,16 @@ from rich.table import Table
 app = typer.Typer(help="Inspect and submit tasks to the local M.A.R.S instance.")
 task_app = typer.Typer(help="List or create local M.A.R.S tasks.")
 models_app = typer.Typer(help="Inspect configured model providers.")
+agent_app = typer.Typer(help="Inspect registered M.A.R.S agents.")
+capability_app = typer.Typer(help="Inspect available M.A.R.S capabilities.")
+integration_app = typer.Typer(help="Inspect connected application integrations.")
+approval_app = typer.Typer(help="Inspect pending user approvals.")
 app.add_typer(task_app, name="task")
 app.add_typer(models_app, name="models")
+app.add_typer(agent_app, name="agent")
+app.add_typer(capability_app, name="capability")
+app.add_typer(integration_app, name="integration")
+app.add_typer(approval_app, name="approval")
 console = Console()
 
 
@@ -82,6 +90,66 @@ def doctor(ctx: typer.Context) -> None:
     console.print(checks)
     if failures:
         raise typer.Exit(code=1)
+
+
+def display_registry(ctx: typer.Context, endpoint: str, title: str) -> None:
+    payload = request(ctx, "GET", endpoint).json()
+    items = payload.get("items", [])
+    if not items:
+        console.print(payload.get("message", f"No {title.lower()} are registered."))
+        return
+    table = Table(title=title)
+    table.add_column("Name")
+    table.add_column("Status")
+    table.add_column("Details")
+    for item in items:
+        table.add_row(item["name"], item["status"], item.get("detail", ""))
+    console.print(table)
+    if payload.get("message"):
+        console.print(payload["message"])
+
+
+@agent_app.command("list")
+def list_agents(ctx: typer.Context) -> None:
+    """List registered agents without implying execution is available."""
+    display_registry(ctx, "/api/v1/agents", "M.A.R.S agents")
+
+
+@capability_app.command("list")
+def list_capabilities(ctx: typer.Context) -> None:
+    """List current system capabilities and their readiness."""
+    display_registry(ctx, "/api/v1/capabilities", "M.A.R.S capabilities")
+
+
+@integration_app.command("list")
+def list_integrations(ctx: typer.Context) -> None:
+    """List registered application integrations."""
+    display_registry(ctx, "/api/v1/integrations", "M.A.R.S integrations")
+
+
+@approval_app.command("list")
+def list_approvals(ctx: typer.Context) -> None:
+    """List approvals that are waiting on the user."""
+    display_registry(ctx, "/api/v1/approvals", "M.A.R.S approvals")
+
+
+@app.command("logs")
+def logs(ctx: typer.Context) -> None:
+    """Show saved task history and the limits of current logging."""
+    payload = request(ctx, "GET", "/api/v1/logs").json()
+    items = payload.get("items", [])
+    if not items:
+        console.print("No saved task history yet.")
+    else:
+        table = Table(title="M.A.R.S task history")
+        table.add_column("ID", style="dim")
+        table.add_column("Status")
+        table.add_column("Request", max_width=58)
+        table.add_column("Created")
+        for item in items:
+            table.add_row(item["id"], item["status"], item["title"], item["created_at"])
+        console.print(table)
+    console.print(payload.get("message", "Tool execution logs are unavailable."))
 
 
 @models_app.command("status")

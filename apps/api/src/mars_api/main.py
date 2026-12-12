@@ -57,6 +57,25 @@ class TaskRecord(BaseModel):
     created_at: str
 
 
+class RegistryStatus(BaseModel):
+    state: Literal["ready", "partial", "not_connected"]
+    message: str
+    items: list[dict[str, str]]
+
+
+class TaskLogEntry(BaseModel):
+    id: str
+    title: str
+    status: str
+    detail: str
+    created_at: str
+
+
+class TaskLogStatus(BaseModel):
+    message: str
+    items: list[TaskLogEntry]
+
+
 model_gateway = ModelGateway.from_env()
 model_generation_lock = Lock()
 
@@ -234,6 +253,78 @@ def get_model_status() -> ModelStatus:
         requests_today=int(row["requests"]),
         input_tokens_today=int(row["input_tokens"]),
         output_tokens_today=int(row["output_tokens"]),
+    )
+
+
+@app.get("/api/v1/agents", response_model=RegistryStatus)
+def list_agents() -> RegistryStatus:
+    return RegistryStatus(
+        state="not_connected",
+        message="No agent execution service is connected.",
+        items=[],
+    )
+
+
+@app.get("/api/v1/capabilities", response_model=RegistryStatus)
+def list_capabilities() -> RegistryStatus:
+    remote_configured = bool(
+        os.getenv("MARS_REMOTE_API_HOST", "").strip()
+        and os.getenv("MARS_REMOTE_API_TOKEN", "").strip()
+    )
+    return RegistryStatus(
+        state="partial",
+        message="This registry reports current service capabilities; it does not authorize actions.",
+        items=[
+            {"name": "Local task intake", "status": "available", "detail": "Requests can be saved and reviewed locally."},
+            {
+                "name": "Model text generation",
+                "status": "available" if model_gateway.configured else "not_configured",
+                "detail": f"{model_gateway.active_provider} · {model_gateway.active_model}",
+            },
+            {
+                "name": "Private remote API",
+                "status": "enabled" if remote_configured else "disabled",
+                "detail": "Tailscale listener and bearer token configuration.",
+            },
+            {"name": "Task execution", "status": "not_connected", "detail": "Saved requests are not executed."},
+            {"name": "Application integrations", "status": "not_connected", "detail": "No external application connectors are registered."},
+        ],
+    )
+
+
+@app.get("/api/v1/integrations", response_model=RegistryStatus)
+def list_integrations() -> RegistryStatus:
+    return RegistryStatus(
+        state="not_connected",
+        message="No external application connectors are registered.",
+        items=[],
+    )
+
+
+@app.get("/api/v1/approvals", response_model=RegistryStatus)
+def list_approvals() -> RegistryStatus:
+    return RegistryStatus(
+        state="not_connected",
+        message="The approval workflow is not connected; there are no actionable approvals.",
+        items=[],
+    )
+
+
+@app.get("/api/v1/logs", response_model=TaskLogStatus)
+def list_logs(limit: int = 50) -> TaskLogStatus:
+    tasks = list_tasks(limit)
+    return TaskLogStatus(
+        message="Showing saved task history. Tool and execution logs are not available yet.",
+        items=[
+            TaskLogEntry(
+                id=task.id,
+                title=task.title,
+                status=task.status,
+                detail=task.detail,
+                created_at=task.created_at,
+            )
+            for task in tasks
+        ],
     )
 
 

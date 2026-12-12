@@ -50,6 +50,47 @@ def test_health_reports_local_service(tmp_path, monkeypatch):
     }
 
 
+def test_experience_registries_report_live_capability_boundaries(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "model_gateway", ModelGateway(api_key=None, model="test-model"))
+    monkeypatch.delenv("MARS_REMOTE_API_HOST", raising=False)
+    monkeypatch.delenv("MARS_REMOTE_API_TOKEN", raising=False)
+    with make_client(tmp_path, monkeypatch) as client:
+        agents = client.get("/api/v1/agents").json()
+        capabilities = client.get("/api/v1/capabilities").json()
+        integrations = client.get("/api/v1/integrations").json()
+        approvals = client.get("/api/v1/approvals").json()
+
+    assert agents == {
+        "state": "not_connected",
+        "message": "No agent execution service is connected.",
+        "items": [],
+    }
+    assert capabilities["state"] == "partial"
+    assert {item["name"]: item["status"] for item in capabilities["items"]} == {
+        "Local task intake": "available",
+        "Model text generation": "not_configured",
+        "Private remote API": "disabled",
+        "Task execution": "not_connected",
+        "Application integrations": "not_connected",
+    }
+    assert integrations["items"] == []
+    assert "No external application connectors" in integrations["message"]
+    assert approvals["items"] == []
+    assert "not connected" in approvals["message"]
+
+
+def test_logs_expose_saved_task_history_and_label_missing_execution_logs(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch) as client:
+        created = client.post("/api/v1/tasks", json={"objective": "Review the project brief"})
+        logs = client.get("/api/v1/logs?limit=1")
+
+    assert created.status_code == 201
+    assert logs.status_code == 200
+    assert logs.json()["items"][0]["id"] == created.json()["id"]
+    assert logs.json()["items"][0]["status"] == "queued"
+    assert "Tool and execution logs are not available yet" in logs.json()["message"]
+
+
 def test_remote_http_api_requires_a_bearer_token_and_keeps_loopback_access(tmp_path, monkeypatch):
     monkeypatch.delenv("MARS_REMOTE_API_TOKEN", raising=False)
     with make_client(tmp_path, monkeypatch, ("100.64.0.20", 50000)) as remote_client:
