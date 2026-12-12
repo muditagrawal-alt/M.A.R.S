@@ -12,11 +12,21 @@ import {
   View,
 } from 'react-native'
 import { StatusBar } from 'expo-status-bar'
+import * as Notifications from 'expo-notifications'
 import * as SecureStore from 'expo-secure-store'
 import * as DocumentPicker from 'expo-document-picker'
 import * as ImagePicker from 'expo-image-picker'
 import * as Speech from 'expo-speech'
 import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from 'expo-speech-recognition'
+
+Notifications.setNotificationHandler({
+  handleNotification: async () => ({
+    shouldPlaySound: true,
+    shouldSetBadge: false,
+    shouldShowBanner: true,
+    shouldShowList: true,
+  }),
+})
 
 type Task = {
   id: string
@@ -51,6 +61,7 @@ const DOCUMENT_TYPES = [
 
 const URL_KEY = 'mars.remote.api-url'
 const TOKEN_KEY = 'mars.remote.api-token'
+const LOCAL_APPROVAL_ALERTS_KEY = 'mars.local-approval-alerts'
 function isTailscaleIpv4(host: string) {
   const octets = host.split('.').map(Number)
   return octets.length === 4
@@ -151,6 +162,9 @@ export default function App() {
   const [projects, setProjects] = useState<Project[]>([])
   const [approvalRequests, setApprovalRequests] = useState<ApprovalRequest[]>([])
   const [approvalMessage, setApprovalMessage] = useState('')
+  const [localAlertsEnabled, setLocalAlertsEnabled] = useState(false)
+  const [localAlertsWorking, setLocalAlertsWorking] = useState(false)
+  const [localAlertsMessage, setLocalAlertsMessage] = useState('')
   const [selectedProjectId, setSelectedProjectId] = useState('')
   const [projectMemories, setProjectMemories] = useState<ProjectMemory[]>([])
   const [projectMemoryDraft, setProjectMemoryDraft] = useState('')
@@ -174,6 +188,8 @@ export default function App() {
   const [voiceLocale, setVoiceLocale] = useState<VoiceLocale>('en-IN')
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null)
   const recognitionLocaleRef = useRef(voiceLocale)
+  const approvalBaselineReadyRef = useRef(false)
+  const seenApprovalIdsRef = useRef<Set<string>>(new Set())
 
   useSpeechRecognitionEvent('start', () => {
     setRecognizing(true)
@@ -204,14 +220,24 @@ export default function App() {
     let active = true
     void (async () => {
       try {
-        const [savedUrl, savedToken] = await Promise.all([
+        const [savedUrl, savedToken, savedAlertPreference] = await Promise.all([
           SecureStore.getItemAsync(URL_KEY),
           SecureStore.getItemAsync(TOKEN_KEY),
+          SecureStore.getItemAsync(LOCAL_APPROVAL_ALERTS_KEY),
         ])
+        let alertsGranted = true
+        if (savedAlertPreference === 'enabled' && Platform.OS !== 'web') {
+          alertsGranted = (await Notifications.getPermissionsAsync()).granted
+        }
         if (active) {
           setBaseUrl(savedUrl ?? '')
           setUrlDraft(savedUrl ?? '')
           setToken(savedToken ?? '')
+          setLocalAlertsEnabled(savedAlertPreference === 'enabled' && alertsGranted)
+          if (savedAlertPreference === 'enabled' && !alertsGranted) {
+            setLocalAlertsMessage('Device notification permission is off. Re-enable it in device Settings.')
+            await SecureStore.deleteItemAsync(LOCAL_APPROVAL_ALERTS_KEY)
+          }
         }
       } catch {
         if (active) setMessage('Secure settings could not be read on this device.')
@@ -227,12 +253,32 @@ export default function App() {
     setRefreshing(true)
     try {
       await apiRequest<{ status: string }>(baseUrl, token, '/health')
-      const [remoteTasks, remoteMemories, remoteProjects, remoteApprovals] = await Promise.all([
+      const [remoteTasks, remoteMemories, remoteProjects, remoteApprovalList] = await Promise.all([
         apiRequest<Task[]>(baseUrl, token, '/api/v1/tasks?limit=100'),
         apiRequest<Memory[]>(baseUrl, token, '/api/v1/memories?limit=500'),
         apiRequest<Project[]>(baseUrl, token, '/api/v1/projects?limit=100'),
-        apiRequest<ApprovalRequest[]>(baseUrl, token, '/api/v1/approval-requests?limit=100').catch(() => []),
+        apiRequest<ApprovalRequest[]>(baseUrl, token, '/api/v1/approval-requests?limit=100').catch(() => null),
       ])
+      const remoteApprovals = remoteApprovalList ?? []
+      if (remoteApprovalList !== null) {
+        const previouslySeenApprovalIds = seenApprovalIdsRef.current
+        const newApprovalArrived = approvalBaselineReadyRef.current
+          && remoteApprovals.some((approval) => approval.status === 'pending' && !previouslySeenApprovalIds.has(approval.id))
+        if (newApprovalArrived && localAlertsEnabled) {
+          void Notifications.scheduleNotificationAsync({
+            content: {
+              title: 'M.A.R.S approval waiting',
+              body: 'Open M.A.R.S to review a request.',
+              sound: 'default',
+            },
+            trigger: null,
+          }).catch(() => setLocalAlertsMessage('The device could not show an approval alert. Check notification permissions in Settings.'))
+        }
+        const seenApprovalIds = new Set(seenApprovalIdsRef.current)
+        remoteApprovals.forEach((approval) => seenApprovalIds.add(approval.id))
+        seenApprovalIdsRef.current = seenApprovalIds
+        approvalBaselineReadyRef.current = true
+      }
       const activeProjectId = remoteProjects.some((project) => project.id === selectedProjectId)
         ? selectedProjectId
         : remoteProjects[0]?.id ?? ''
@@ -261,7 +307,7 @@ export default function App() {
     } finally {
       setRefreshing(false)
     }
-  }, [baseUrl, token, selectedProjectId])
+  }, [baseUrl, token, selectedProjectId, localAlertsEnabled])
 
   useEffect(() => {
     if (!loaded || !baseUrl || !token) {
@@ -291,6 +337,8 @@ export default function App() {
         setProjects([])
         setApprovalRequests([])
         setApprovalMessage('')
+        seenApprovalIdsRef.current = new Set()
+        approvalBaselineReadyRef.current = false
         setSelectedProjectId('')
         setProjectMemories([])
         setVoiceMessages([])
@@ -327,6 +375,8 @@ export default function App() {
               setProjects([])
               setApprovalRequests([])
               setApprovalMessage('')
+              seenApprovalIdsRef.current = new Set()
+              approvalBaselineReadyRef.current = false
               setSelectedProjectId('')
               setProjectMemories([])
               setProjectMemoryDraft('')
@@ -570,6 +620,57 @@ export default function App() {
       setApprovalMessage(error instanceof Error ? error.message : 'The approval could not be updated.')
     } finally {
       setBusy(false)
+    }
+  }
+
+  const enableLocalApprovalAlerts = async () => {
+    if (Platform.OS === 'web') {
+      setLocalAlertsMessage('On-device approval alerts are available in the iOS or Android app.')
+      return
+    }
+    if (!baseUrl || !token || connectionState !== 'connected') {
+      setLocalAlertsMessage('Connect to your MARS host before enabling approval alerts.')
+      return
+    }
+    setLocalAlertsWorking(true)
+    setLocalAlertsMessage('')
+    try {
+      if (Platform.OS === 'android') {
+        await Notifications.setNotificationChannelAsync('default', {
+          name: 'M.A.R.S approvals',
+          importance: Notifications.AndroidImportance.DEFAULT,
+          vibrationPattern: [0, 180, 120, 180],
+          lightColor: '#b5c7a7',
+        })
+      }
+      const currentPermission = await Notifications.getPermissionsAsync()
+      const permission = currentPermission.granted
+        ? currentPermission
+        : await Notifications.requestPermissionsAsync()
+      if (!permission.granted) {
+        setLocalAlertsMessage('Notification permission was not granted. You can change it in device Settings.')
+        return
+      }
+      await SecureStore.setItemAsync(LOCAL_APPROVAL_ALERTS_KEY, 'enabled')
+      setLocalAlertsEnabled(true)
+      setLocalAlertsMessage('On-device alerts are enabled. M.A.R.S checks for new requests while this app is open.')
+    } catch (error) {
+      setLocalAlertsMessage(error instanceof Error ? error.message : 'On-device alerts could not be enabled.')
+    } finally {
+      setLocalAlertsWorking(false)
+    }
+  }
+
+  const disableLocalApprovalAlerts = async () => {
+    setLocalAlertsWorking(true)
+    try {
+      await SecureStore.deleteItemAsync(LOCAL_APPROVAL_ALERTS_KEY)
+      setLocalAlertsEnabled(false)
+      setLocalAlertsMessage('On-device approval alerts are disabled.')
+    } catch {
+      setLocalAlertsMessage('The alert preference could not be removed from this device.')
+    } finally {
+      setLocalAlertsWorking(false)
     }
   }
 
@@ -819,6 +920,16 @@ export default function App() {
           </View>
           <View style={styles.card}>
             {approvalMessage ? <Text accessibilityLiveRegion="polite" style={styles.approvalStatus}>{approvalMessage}</Text> : null}
+            <View style={styles.localAlertsRow}>
+              <View style={styles.localAlertsCopy}>
+                <Text style={styles.localAlertsTitle}>On-device alerts</Text>
+                <Text style={styles.localAlertsDescription}>{Platform.OS === 'web' ? 'Available in the iOS or Android app.' : localAlertsEnabled ? 'Checks for new requests while this app is open.' : 'Get a device alert when a new request appears while the app is checking.'}</Text>
+              </View>
+              <Pressable accessibilityRole="button" disabled={localAlertsWorking || (Platform.OS === 'web' || (!connected && !localAlertsEnabled))} onPress={() => void (localAlertsEnabled ? disableLocalApprovalAlerts() : enableLocalApprovalAlerts())} style={[styles.localAlertsButton, (!connected && !localAlertsEnabled || Platform.OS === 'web' || localAlertsWorking) && styles.disabledButton]}>
+                <Text style={styles.localAlertsButtonText}>{localAlertsWorking ? 'Saving…' : localAlertsEnabled ? 'Disable' : 'Enable'}</Text>
+              </Pressable>
+            </View>
+            {localAlertsMessage ? <Text accessibilityLiveRegion="polite" style={styles.approvalStatus}>{localAlertsMessage}</Text> : null}
             {pendingApprovals.map((approval) => <View key={approval.id} style={styles.approvalCard}>
               <View style={styles.approvalHeading}><Text style={styles.approvalTitle}>{approval.title}</Text><Text style={styles.approvalBadge}>REVIEW</Text></View>
               <Text style={styles.approvalDetail}>{approval.detail || 'No additional details were provided.'}</Text>
@@ -938,6 +1049,12 @@ const styles = StyleSheet.create({
   projectMemoryActionText: { color: '#c6d6b7', fontSize: 8, fontWeight: '600', padding: 5 },
   projectMemoryEmpty: { alignItems: 'center', padding: 15 },
   approvalStatus: { color: '#c9d7bd', fontSize: 9, lineHeight: 14, marginBottom: 9 },
+  localAlertsRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12, borderWidth: 1, borderColor: '#41483f', borderRadius: 8, paddingVertical: 10, paddingHorizontal: 11, marginBottom: 12, backgroundColor: '#242a24' },
+  localAlertsCopy: { flex: 1 },
+  localAlertsTitle: { color: '#dce3d4', fontSize: 9, fontWeight: '700' },
+  localAlertsDescription: { color: '#92998e', fontSize: 8, lineHeight: 12, marginTop: 4 },
+  localAlertsButton: { minHeight: 30, justifyContent: 'center', borderWidth: 1, borderColor: '#65705e', borderRadius: 5, paddingHorizontal: 10 },
+  localAlertsButtonText: { color: '#d5dfcb', fontSize: 8, fontWeight: '700' },
   approvalCard: { borderWidth: 1, borderColor: '#41483f', borderRadius: 8, backgroundColor: '#242a24', padding: 12, marginBottom: 8 },
   approvalHeading: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
   approvalTitle: { flex: 1, color: '#e4e8dd', fontSize: 10, fontWeight: '700' },
