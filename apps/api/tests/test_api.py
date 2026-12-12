@@ -1,4 +1,5 @@
 import json
+import os
 from io import BytesIO
 from types import SimpleNamespace
 from urllib.error import HTTPError
@@ -17,6 +18,17 @@ from mars_api.models import (
     ProviderResult,
     TokenUsage,
 )
+
+
+def test_local_environment_loading_supports_env_and_preserves_local_precedence(tmp_path, monkeypatch):
+    variable = "MARS_TEST_PROVIDER_ENV_VALUE"
+    monkeypatch.delenv(variable, raising=False)
+    (tmp_path / ".env.local").write_text(f"{variable}=from-local\n")
+    (tmp_path / ".env").write_text(f"{variable}=from-env\n")
+
+    main.load_api_environment(tmp_path)
+
+    assert os.environ[variable] == "from-local"
 
 
 def make_client(tmp_path, monkeypatch):
@@ -151,6 +163,27 @@ def test_gemini_adapter_uses_stateless_interactions_and_reads_usage(monkeypatch)
             },
         },
     ]
+
+
+def test_gemini_adapter_marks_sdk_connection_failures_as_retryable(monkeypatch):
+    class APIConnectionError(Exception):
+        pass
+
+    class FakeInteractions:
+        def create(self, **kwargs):
+            raise APIConnectionError()
+
+    class FakeClient:
+        def __init__(self, api_key, http_options):
+            self.interactions = FakeInteractions()
+
+    monkeypatch.setattr(genai, "Client", FakeClient)
+
+    with pytest.raises(ModelProviderError) as error:
+        GeminiProvider("fake-key").generate("hello", "test-model", 8)
+
+    assert error.value.status_code is None
+    assert error.value.retryable is True
 
 
 def test_groq_adapter_uses_openai_compatible_json_schema_and_usage(monkeypatch):

@@ -27,7 +27,15 @@ from mars_api.models import (
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[4]
-load_dotenv(PROJECT_ROOT / ".env.local", override=False)
+
+
+def load_api_environment(project_root: Path) -> None:
+    # Keep .env.local's existing precedence, with .env as a convenient fallback.
+    load_dotenv(project_root / ".env.local", override=False)
+    load_dotenv(project_root / ".env", override=False)
+
+
+load_api_environment(PROJECT_ROOT)
 configured_data_dir = Path(os.getenv("MARS_DATA_DIR", "data")).expanduser()
 DATA_DIR = configured_data_dir if configured_data_dir.is_absolute() else PROJECT_ROOT / configured_data_dir
 DB_PATH = DATA_DIR / "mars-experience.sqlite3"

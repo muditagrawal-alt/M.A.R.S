@@ -118,6 +118,17 @@ class ModelProviderError(Exception):
         self.retryable = retryable
 
 
+def is_connection_failure(error: Exception) -> bool:
+    retryable_names = {
+        "APIConnectionError",
+        "ConnectError",
+        "ConnectTimeout",
+        "ReadTimeout",
+        "TimeoutException",
+    }
+    return any(error_type.__name__ in retryable_names for error_type in type(error).__mro__)
+
+
 class GeminiProvider:
     def __init__(self, api_key: str) -> None:
         self.api_key = api_key
@@ -176,7 +187,7 @@ class GeminiProvider:
                 status_code = None
             retryable = status_code in {408, 409, 429, 500, 502, 503, 504} or isinstance(
                 exc, (TimeoutError, ConnectionError, OSError)
-            )
+            ) or is_connection_failure(exc)
             raise ModelProviderError(
                 "Gemini request failed.", status_code=status_code, retryable=retryable
             ) from exc
