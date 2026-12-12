@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
+from urllib.parse import quote
 
 import httpx
 import typer
@@ -46,7 +47,15 @@ def request(ctx: typer.Context, method: str, path: str, **kwargs: Any) -> httpx.
         response = httpx.request(method, url, timeout=5, headers=headers, **kwargs)
         response.raise_for_status()
         return response
-    except httpx.HTTPError as exc:
+    except httpx.HTTPStatusError as exc:
+        try:
+            payload = exc.response.json()
+        except ValueError:
+            payload = {}
+        detail = payload.get("detail") if isinstance(payload, dict) else None
+        console.print(f"[red]M.A.R.S API error ({exc.response.status_code})[/red]: {detail or exc.response.reason_phrase}")
+        raise typer.Exit(code=1) from exc
+    except httpx.RequestError as exc:
         console.print(f"[red]M.A.R.S API unavailable:[/red] {exc}")
         raise typer.Exit(code=1) from exc
 
@@ -129,8 +138,42 @@ def list_integrations(ctx: typer.Context) -> None:
 
 @approval_app.command("list")
 def list_approvals(ctx: typer.Context) -> None:
-    """List approvals that are waiting on the user."""
-    display_registry(ctx, "/api/v1/approvals", "M.A.R.S approvals")
+    """List pending and recently resolved approval requests."""
+    approvals = request(ctx, "GET", "/api/v1/approval-requests?limit=100").json()
+    if not approvals:
+        console.print("No approval requests yet.")
+        return
+    table = Table(title="M.A.R.S approval inbox")
+    table.add_column("ID", style="dim")
+    table.add_column("Status")
+    table.add_column("Request", max_width=48)
+    for approval in approvals:
+        table.add_row(
+            approval["id"],
+            approval["status"],
+            approval["title"],
+        )
+    console.print(table)
+
+
+def decide_approval(ctx: typer.Context, approval_id: str, decision: Literal["approve", "reject"]) -> None:
+    """Record an approval decision; this does not execute the requested action."""
+    encoded_id = quote(approval_id, safe="")
+    approval = request(ctx, "POST", f"/api/v1/approval-requests/{encoded_id}/{decision}").json()
+    console.print(f"[green]Recorded[/green] {approval['id']}: {approval['status']}.")
+    console.print("No action runs automatically in this phase.")
+
+
+@approval_app.command("approve")
+def approve_request(ctx: typer.Context, approval_id: str) -> None:
+    """Record approval for one request without executing its action."""
+    decide_approval(ctx, approval_id, "approve")
+
+
+@approval_app.command("reject")
+def reject_request(ctx: typer.Context, approval_id: str) -> None:
+    """Record rejection for one request."""
+    decide_approval(ctx, approval_id, "reject")
 
 
 @app.command("logs")

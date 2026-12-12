@@ -64,23 +64,113 @@ def test_capability_list_displays_current_readiness(monkeypatch):
     assert "Registry is informational." in result.stdout
 
 
-def test_integration_and_approval_lists_report_not_connected_state(monkeypatch):
+def test_integration_list_reports_disconnected_state_and_approval_list_is_empty(monkeypatch):
+    calls = []
+
     def fake_request(method, url, **kwargs):
-        name = "integration" if url.endswith("integrations") else "approval"
-        return response(method, url, {
-            "state": "not_connected",
-            "message": f"No {name} service is connected.",
-            "items": [],
-        })
+        calls.append((method, url))
+        if url.endswith("integrations"):
+            return response(method, url, {
+                "state": "not_connected",
+                "message": "No application connectors are registered.",
+                "items": [],
+            })
+        return response(method, url, [])
 
     monkeypatch.setattr(main.httpx, "request", fake_request)
     integrations = runner.invoke(main.app, ["integration", "list"])
     approvals = runner.invoke(main.app, ["approval", "list"])
 
     assert integrations.exit_code == 0
-    assert "No integration service is connected." in integrations.stdout
+    assert "No application connectors are registered." in integrations.stdout
     assert approvals.exit_code == 0
-    assert "No approval service is connected." in approvals.stdout
+    assert "No approval requests yet." in approvals.stdout
+    assert calls == [
+        ("GET", "http://127.0.0.1:8000/api/v1/integrations"),
+        ("GET", "http://127.0.0.1:8000/api/v1/approval-requests?limit=100"),
+    ]
+
+
+def test_approval_list_displays_pending_and_recent_decisions(monkeypatch):
+    def fake_request(method, url, **kwargs):
+        return response(method, url, [
+            {
+                "id": "APR-1234ABCD5678",
+                "title": "Publish the report",
+                "detail": "Share the reviewed document.",
+                "source": "Supervisor",
+                "task_id": "TASK-1234ABCD",
+                "status": "pending",
+                "created_at": "2026-12-12T10:00:00+00:00",
+                "updated_at": "2026-12-12T10:00:00+00:00",
+            },
+            {
+                "id": "APR-8765DCBA4321",
+                "title": "Archive old draft",
+                "detail": "",
+                "source": "M.A.R.S",
+                "task_id": None,
+                "status": "rejected",
+                "created_at": "2026-12-12T09:00:00+00:00",
+                "updated_at": "2026-12-12T09:30:00+00:00",
+            },
+        ])
+
+    monkeypatch.setattr(main.httpx, "request", fake_request)
+    result = runner.invoke(main.app, ["approval", "list"])
+
+    assert result.exit_code == 0
+    assert "M.A.R.S approval inbox" in result.stdout
+    assert "APR-1234ABCD5678" in result.stdout
+    assert "Publish the report" in result.stdout
+    assert "pending" in result.stdout
+    assert "rejected" in result.stdout
+
+
+def test_approval_decisions_record_status_without_running_actions(monkeypatch):
+    calls = []
+
+    def fake_request(method, url, **kwargs):
+        calls.append((method, url, kwargs.get("json")))
+        decision = "approved" if url.endswith("/approve") else "rejected"
+        return response(method, url, {
+            "id": "APR-1234ABCD5678",
+            "title": "Publish the report",
+            "detail": "",
+            "source": "M.A.R.S",
+            "task_id": None,
+            "status": decision,
+            "created_at": "2026-12-12T10:00:00+00:00",
+            "updated_at": "2026-12-12T10:01:00+00:00",
+        })
+
+    monkeypatch.setattr(main.httpx, "request", fake_request)
+    approved = runner.invoke(main.app, ["approval", "approve", "APR-1234ABCD5678"])
+    rejected = runner.invoke(main.app, ["approval", "reject", "APR-1234ABCD5678"])
+
+    assert approved.exit_code == 0
+    assert rejected.exit_code == 0
+    assert "approved" in approved.stdout
+    assert "rejected" in rejected.stdout
+    assert "No action runs automatically" in approved.stdout
+    assert calls == [
+        ("POST", "http://127.0.0.1:8000/api/v1/approval-requests/APR-1234ABCD5678/approve", None),
+        ("POST", "http://127.0.0.1:8000/api/v1/approval-requests/APR-1234ABCD5678/reject", None),
+    ]
+
+
+def test_approval_decision_shows_conflict_without_calling_api_unavailable(monkeypatch):
+    def reject_duplicate(method, url, **kwargs):
+        request = httpx.Request(method, url)
+        response = httpx.Response(409, json={"detail": "This approval request has already been resolved."}, request=request)
+        raise httpx.HTTPStatusError("Conflict", request=request, response=response)
+
+    monkeypatch.setattr(main.httpx, "request", reject_duplicate)
+    result = runner.invoke(main.app, ["approval", "approve", "APR-1234ABCD5678"])
+
+    assert result.exit_code == 1
+    assert "This approval request has already been resolved." in result.stdout
+    assert "M.A.R.S API unavailable" not in result.stdout
 
 
 def test_logs_displays_saved_tasks_and_missing_tool_log_boundary(monkeypatch):
