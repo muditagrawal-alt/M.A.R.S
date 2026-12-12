@@ -28,6 +28,8 @@ type Task = {
 }
 
 type Memory = { id: string; text: string; created_at: string; updated_at: string }
+type Project = { id: string; name: string; description: string; status: 'active' | 'archived'; created_at: string }
+type ProjectMemory = { id: string; project_id: string; text: string; created_at: string; updated_at: string }
 type VoiceMessage = { id: string; role: 'user' | 'assistant'; text: string; provider?: string; model?: string }
 type VoiceLocale = 'en-IN' | 'hi-IN' | 'en-US'
 type VoiceGeneration = { provider: string; model: string; text: string; created_at: string }
@@ -145,6 +147,13 @@ export default function App() {
   const [tokenDraft, setTokenDraft] = useState('')
   const [tasks, setTasks] = useState<Task[]>([])
   const [memories, setMemories] = useState<Memory[]>([])
+  const [projects, setProjects] = useState<Project[]>([])
+  const [selectedProjectId, setSelectedProjectId] = useState('')
+  const [projectMemories, setProjectMemories] = useState<ProjectMemory[]>([])
+  const [projectMemoryDraft, setProjectMemoryDraft] = useState('')
+  const [editingProjectMemoryId, setEditingProjectMemoryId] = useState<string | null>(null)
+  const [projectMemoryEditDraft, setProjectMemoryEditDraft] = useState('')
+  const [projectMemoryMessage, setProjectMemoryMessage] = useState('')
   const [memoryDraft, setMemoryDraft] = useState('')
   const [objective, setObjective] = useState('')
   const [attachments, setAttachments] = useState<PendingAttachment[]>([])
@@ -215,12 +224,29 @@ export default function App() {
     setRefreshing(true)
     try {
       await apiRequest<{ status: string }>(baseUrl, token, '/health')
-      const [remoteTasks, remoteMemories] = await Promise.all([
+      const [remoteTasks, remoteMemories, remoteProjects] = await Promise.all([
         apiRequest<Task[]>(baseUrl, token, '/api/v1/tasks?limit=100'),
         apiRequest<Memory[]>(baseUrl, token, '/api/v1/memories?limit=500'),
+        apiRequest<Project[]>(baseUrl, token, '/api/v1/projects?limit=100'),
       ])
+      const activeProjectId = remoteProjects.some((project) => project.id === selectedProjectId)
+        ? selectedProjectId
+        : remoteProjects[0]?.id ?? ''
+      let remoteProjectMemories: ProjectMemory[] = []
+      let projectMemoryLoadError = ''
+      if (activeProjectId) {
+        try {
+          remoteProjectMemories = await apiRequest<ProjectMemory[]>(baseUrl, token, `/api/v1/projects/${encodeURIComponent(activeProjectId)}/memories?limit=200`)
+        } catch (error) {
+          projectMemoryLoadError = error instanceof Error ? error.message : 'Project notes could not be loaded.'
+        }
+      }
       setTasks(remoteTasks)
       setMemories(remoteMemories)
+      setProjects(remoteProjects)
+      setSelectedProjectId(activeProjectId)
+      setProjectMemories(remoteProjectMemories)
+      setProjectMemoryMessage(projectMemoryLoadError)
       setConnectionState('connected')
       setMessage('')
       setLastUpdated(new Date().toISOString())
@@ -230,7 +256,7 @@ export default function App() {
     } finally {
       setRefreshing(false)
     }
-  }, [baseUrl, token])
+  }, [baseUrl, token, selectedProjectId])
 
   useEffect(() => {
     if (!loaded || !baseUrl || !token) {
@@ -257,6 +283,9 @@ export default function App() {
       setToken(nextToken)
       setTokenDraft('')
       if (hostChanged) {
+        setProjects([])
+        setSelectedProjectId('')
+        setProjectMemories([])
         setVoiceMessages([])
         setVoiceDraft('')
         setVoiceStatus('')
@@ -288,6 +317,13 @@ export default function App() {
               setTokenDraft('')
               setTasks([])
               setMemories([])
+              setProjects([])
+              setSelectedProjectId('')
+              setProjectMemories([])
+              setProjectMemoryDraft('')
+              setEditingProjectMemoryId(null)
+              setProjectMemoryEditDraft('')
+              setProjectMemoryMessage('')
               setVoiceMessages([])
               setVoiceDraft('')
               setVoiceStatus('')
@@ -446,6 +482,66 @@ export default function App() {
       setMessage('Preference removed from your MARS host and connected desktop.')
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'The preference could not be removed.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const saveProjectMemory = async () => {
+    const text = projectMemoryDraft.trim()
+    if (!text || !selectedProjectId || !token || busy) return
+    setBusy(true)
+    setProjectMemoryMessage('')
+    try {
+      const saved = await apiRequest<ProjectMemory>(baseUrl, token, `/api/v1/projects/${encodeURIComponent(selectedProjectId)}/memories`, {
+        method: 'POST',
+        body: JSON.stringify({ text }),
+      })
+      setProjectMemories((current) => [saved, ...current.filter((entry) => entry.id !== saved.id)])
+      setProjectMemoryDraft('')
+      setProjectMemoryMessage('Note saved to this project on your MARS host.')
+    } catch (error) {
+      setProjectMemoryMessage(error instanceof Error ? error.message : 'The project note could not be saved.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const updateProjectMemory = async (memory: ProjectMemory) => {
+    const text = projectMemoryEditDraft.trim()
+    if (!text || !selectedProjectId || !token || busy) return
+    setBusy(true)
+    setProjectMemoryMessage('')
+    try {
+      const updated = await apiRequest<ProjectMemory>(baseUrl, token, `/api/v1/projects/${encodeURIComponent(selectedProjectId)}/memories/${encodeURIComponent(memory.id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ text }),
+      })
+      setProjectMemories((current) => current.map((entry) => entry.id === updated.id ? updated : entry).sort((a, b) => b.updated_at.localeCompare(a.updated_at)))
+      setEditingProjectMemoryId(null)
+      setProjectMemoryEditDraft('')
+      setProjectMemoryMessage('Project note updated on your MARS host.')
+    } catch (error) {
+      setProjectMemoryMessage(error instanceof Error ? error.message : 'The project note could not be updated.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const deleteProjectMemory = async (memory: ProjectMemory) => {
+    if (!selectedProjectId || !token || busy) return
+    setBusy(true)
+    setProjectMemoryMessage('')
+    try {
+      await apiRequest<void>(baseUrl, token, `/api/v1/projects/${encodeURIComponent(selectedProjectId)}/memories/${encodeURIComponent(memory.id)}`, { method: 'DELETE' })
+      setProjectMemories((current) => current.filter((entry) => entry.id !== memory.id))
+      if (editingProjectMemoryId === memory.id) {
+        setEditingProjectMemoryId(null)
+        setProjectMemoryEditDraft('')
+      }
+      setProjectMemoryMessage('Project note removed from your MARS host.')
+    } catch (error) {
+      setProjectMemoryMessage(error instanceof Error ? error.message : 'The project note could not be removed.')
     } finally {
       setBusy(false)
     }
@@ -622,7 +718,7 @@ export default function App() {
               <Pressable accessibilityRole="button" disabled={voiceBusy} onPress={() => recognizing ? stopSpeechCapture() : void startSpeechCapture()} style={[styles.voiceMicButton, voiceBusy && styles.disabledButton]}><Text style={styles.voiceMicButtonText}>{recognizing ? 'Stop dictation' : 'Dictate'}</Text></Pressable>
               <Pressable accessibilityRole="button" disabled={!voiceDraft.trim() || !connected || voiceBusy || recognizing} onPress={() => void sendVoiceMessage()} style={[styles.primaryButton, styles.voiceSendButton, (!voiceDraft.trim() || !connected || voiceBusy || recognizing) && styles.disabledButton]}><Text style={styles.primaryButtonText}>{voiceBusy ? 'Waiting…' : 'Send to MARS'}</Text></Pressable>
             </View>
-            <Text style={styles.voicePrivacy}>Speech is transcribed on this device. Only after you tap Send, the message and up to 8 recent chat messages go to Gemini; Groq is used only if its fallback is enabled. Conversation history stays on this device.</Text>
+            <Text style={styles.voicePrivacy}>Speech is transcribed on this device. Only after you tap Send, the message and up to 8 recent chat messages go to Gemini, or Groq when its fallback is enabled. Conversation history stays in this app session.</Text>
             {voiceStatus ? <Text accessibilityLiveRegion="polite" style={styles.voiceStatus}>{voiceStatus}</Text> : null}
             {voiceMessages.map((entry) => <View key={entry.id} style={[styles.voiceBubble, entry.role === 'user' ? styles.voiceBubbleUser : styles.voiceBubbleAssistant]}>
               <View style={styles.voiceBubbleHeading}><Text style={styles.voiceBubbleRole}>{entry.role === 'assistant' ? `M.A.R.S${entry.provider ? ` · ${entry.provider}` : ''}` : 'YOU'}</Text>{entry.role === 'assistant' ? <Pressable accessibilityRole="button" onPress={() => readVoiceMessage(entry)}><Text style={styles.voiceReadButton}>{speakingMessageId === entry.id ? 'Stop' : 'Read aloud'}</Text></Pressable> : null}</View>
@@ -653,6 +749,42 @@ export default function App() {
               <Pressable accessibilityRole="button" disabled={busy} onPress={() => void removeMemory(memory)}><Text style={styles.removeAttachmentText}>Remove</Text></Pressable>
             </View>)}
             {!memories.length ? <Text style={styles.memoryEmpty}>No shared preferences saved yet.</Text> : null}
+          </View>
+
+          <View style={styles.sectionHeading}>
+            <View><Text style={styles.sectionTitle}>Project memories</Text><Text style={styles.sectionSubtitle}>{projects.length ? `${projectMemories.length} notes for this project` : 'Projects from your MARS host'}</Text></View>
+          </View>
+          <View style={styles.card}>
+            {projects.length ? <>
+              <Text style={styles.fieldLabel}>Project</Text>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.projectChoices}>
+                {projects.map((project) => <Pressable accessibilityRole="button" accessibilityState={{ selected: selectedProjectId === project.id }} key={project.id} onPress={() => { setSelectedProjectId(project.id); setProjectMemories([]); setEditingProjectMemoryId(null); setProjectMemoryEditDraft(''); setProjectMemoryMessage('') }} style={[styles.projectChoice, selectedProjectId === project.id && styles.projectChoiceSelected]}><Text numberOfLines={1} style={[styles.projectChoiceText, selectedProjectId === project.id && styles.projectChoiceTextSelected]}>{project.name}{project.status === 'archived' ? ' · archived' : ''}</Text></Pressable>)}
+              </ScrollView>
+              <Text style={styles.fieldLabel}>Add project context</Text>
+              <TextInput
+                editable={Boolean(token) && !busy && projects.find((project) => project.id === selectedProjectId)?.status === 'active'}
+                maxLength={2000}
+                multiline
+                onChangeText={setProjectMemoryDraft}
+                placeholder="Record a decision or useful project detail…"
+                placeholderTextColor="#81877d"
+                style={[styles.input, styles.projectMemoryInput]}
+                value={projectMemoryDraft}
+              />
+              <Pressable accessibilityRole="button" disabled={!projectMemoryDraft.trim() || !token || busy || projects.find((project) => project.id === selectedProjectId)?.status !== 'active'} onPress={() => void saveProjectMemory()} style={[styles.primaryButton, styles.submitButton, (!projectMemoryDraft.trim() || !token || busy || projects.find((project) => project.id === selectedProjectId)?.status !== 'active') && styles.disabledButton]}><Text style={styles.primaryButtonText}>{busy ? 'Saving…' : 'Save project note'}</Text></Pressable>
+              <Text style={styles.memoryPrivacy}>Project notes stay on your host and are not added to Voice Centre prompts or sent to model providers.</Text>
+              {projectMemoryMessage ? <Text accessibilityLiveRegion="polite" style={styles.projectMemoryStatus}>{projectMemoryMessage}</Text> : null}
+              {projectMemories.map((entry) => <View key={entry.id} style={styles.projectMemoryRow}>
+                {editingProjectMemoryId === entry.id ? <>
+                  <TextInput editable={!busy} maxLength={2000} multiline onChangeText={setProjectMemoryEditDraft} style={[styles.input, styles.projectMemoryEdit]} value={projectMemoryEditDraft} />
+                  <View style={styles.projectMemoryActions}><Pressable accessibilityRole="button" disabled={!projectMemoryEditDraft.trim() || busy} onPress={() => void updateProjectMemory(entry)}><Text style={styles.projectMemoryActionText}>Save</Text></Pressable><Pressable accessibilityRole="button" disabled={busy} onPress={() => { setEditingProjectMemoryId(null); setProjectMemoryEditDraft('') }}><Text style={styles.removeAttachmentText}>Cancel</Text></Pressable></View>
+                </> : <>
+                  <Text style={styles.memoryText}>{entry.text}</Text>
+                  <View style={styles.projectMemoryActions}><Pressable accessibilityRole="button" disabled={busy} onPress={() => { setEditingProjectMemoryId(entry.id); setProjectMemoryEditDraft(entry.text) }}><Text style={styles.projectMemoryActionText}>Edit</Text></Pressable><Pressable accessibilityRole="button" disabled={busy} onPress={() => void deleteProjectMemory(entry)}><Text style={styles.removeAttachmentText}>Remove</Text></Pressable></View>
+                </>}
+              </View>)}
+              {!projectMemories.length ? <Text style={styles.memoryEmpty}>No project notes saved yet.</Text> : null}
+            </> : <View style={styles.projectMemoryEmpty}><Text style={styles.emptyTitle}>No projects on this host</Text><Text style={styles.emptyText}>Create a project in Workspace to keep its decisions and context together.</Text></View>}
           </View>
 
           <View style={styles.sectionHeading}>
@@ -752,6 +884,18 @@ const styles = StyleSheet.create({
   voiceReadButton: { color: '#c6d6b7', fontSize: 8, paddingVertical: 3 },
   voiceBubbleText: { color: '#e0e4d9', fontSize: 10, lineHeight: 16 },
   voiceEmpty: { color: '#92998e', fontSize: 9, lineHeight: 14, marginTop: 12 },
+  projectChoices: { gap: 7, paddingBottom: 12 },
+  projectChoice: { maxWidth: 220, minHeight: 30, justifyContent: 'center', borderWidth: 1, borderColor: '#4a5148', borderRadius: 16, paddingHorizontal: 10 },
+  projectChoiceSelected: { borderColor: '#8da17e', backgroundColor: '#344033' },
+  projectChoiceText: { color: '#aab1a4', fontSize: 8 },
+  projectChoiceTextSelected: { color: '#d8e2cf', fontWeight: '700' },
+  projectMemoryInput: { minHeight: 66, paddingTop: 10, textAlignVertical: 'top' },
+  projectMemoryStatus: { color: '#c9d7bd', fontSize: 9, lineHeight: 14, marginTop: 9 },
+  projectMemoryRow: { borderTopWidth: 1, borderTopColor: '#3b423a', paddingVertical: 10 },
+  projectMemoryEdit: { minHeight: 66, paddingTop: 9, textAlignVertical: 'top', marginBottom: 7 },
+  projectMemoryActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 14 },
+  projectMemoryActionText: { color: '#c6d6b7', fontSize: 8, fontWeight: '600', padding: 5 },
+  projectMemoryEmpty: { alignItems: 'center', padding: 15 },
   attachmentActions: { flexDirection: 'row', gap: 9, marginBottom: 7 },
   attachmentButton: { minHeight: 32, justifyContent: 'center', borderWidth: 1, borderColor: '#4b5548', borderRadius: 6, paddingHorizontal: 10 },
   attachmentButtonText: { color: '#c7d0be', fontSize: 9, fontWeight: '600' },
