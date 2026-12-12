@@ -48,6 +48,7 @@ export type ApiRegistry = { state: 'ready' | 'partial' | 'not_connected'; messag
 export type ApiTaskLog = { id: string; title: string; status: string; detail: string; created_at: string }
 export type ApiTaskLogStatus = { message: string; items: ApiTaskLog[] }
 export type ApiProject = { id: string; name: string; description: string; status: 'active' | 'archived'; created_at: string }
+export type ApiProjectFile = { id: string; project_id: string; filename: string; media_type: string; size_bytes: number; sha256: string; created_at: string }
 export type ApiMemory = { id: string; text: string; created_at: string; updated_at: string }
 
 const apiBaseUrl = (import.meta.env?.VITE_MARS_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '')
@@ -69,6 +70,7 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     headers: { 'Content-Type': 'application/json', ...init?.headers },
   })
   if (!response.ok) throw new Error('M.A.R.S API returned ' + response.status)
+  if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
 }
 
@@ -113,6 +115,40 @@ export function createMarsProject(name: string, description: string) {
 
 export function archiveMarsProject(projectId: string) {
   return apiFetch<ApiProject>(`/api/v1/projects/${encodeURIComponent(projectId)}/archive`, { method: 'POST' })
+}
+
+export function getMarsProjectFiles(projectId: string) {
+  return apiFetch<ApiProjectFile[]>(`/api/v1/projects/${encodeURIComponent(projectId)}/files?limit=50`)
+}
+
+export async function uploadMarsProjectFile(projectId: string, file: File) {
+  const form = new FormData()
+  form.append('file', file)
+  const response = await fetch(`${apiBaseUrl}/api/v1/projects/${encodeURIComponent(projectId)}/files`, {
+    method: 'POST',
+    headers: { Accept: 'application/json' },
+    body: form,
+  })
+  if (!response.ok) {
+    let detail = 'M.A.R.S API returned ' + response.status
+    try {
+      const payload = await response.json() as { detail?: string }
+      if (payload.detail) detail = payload.detail
+    } catch {
+      // Keep the status-based message when the host returned a non-JSON error.
+    }
+    throw new Error(detail)
+  }
+  return response.json() as Promise<ApiProjectFile>
+}
+
+export function downloadMarsProjectFile(projectId: string, fileId: string) {
+  const path = `/api/v1/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(fileId)}/download`
+  window.open(apiBaseUrl + path, '_blank', 'noopener,noreferrer')
+}
+
+export function deleteMarsProjectFile(projectId: string, fileId: string) {
+  return apiFetch<void>(`/api/v1/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(fileId)}`, { method: 'DELETE' })
 }
 
 export function getMarsMemories() {

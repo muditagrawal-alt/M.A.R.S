@@ -172,6 +172,58 @@ def test_personal_memory_rejects_blank_and_oversized_preferences(tmp_path, monke
     assert oversized.status_code == 422
 
 
+def test_project_files_are_stored_listed_downloaded_and_deleted_locally(tmp_path, monkeypatch):
+    contents = b"Research notes for this project."
+    with make_client(tmp_path, monkeypatch) as client:
+        project = client.post("/api/v1/projects", json={"name": "Travel research"}).json()
+        uploaded = client.post(
+            f"/api/v1/projects/{project['id']}/files",
+            files={"file": ("../../research-notes.txt", contents, "text/plain")},
+        )
+        record = uploaded.json()
+        listed = client.get(f"/api/v1/projects/{project['id']}/files")
+        downloaded = client.get(f"/api/v1/projects/{project['id']}/files/{record['id']}/download")
+        deleted = client.delete(f"/api/v1/projects/{project['id']}/files/{record['id']}")
+        listed_after_delete = client.get(f"/api/v1/projects/{project['id']}/files")
+        missing = client.get(f"/api/v1/projects/{project['id']}/files/{record['id']}/download")
+
+    assert uploaded.status_code == 201
+    assert record["filename"] == "research-notes.txt"
+    assert record["project_id"] == project["id"]
+    assert record["size_bytes"] == len(contents)
+    assert record["sha256"] == hashlib.sha256(contents).hexdigest()
+    assert listed.status_code == 200
+    assert listed.json()[0]["id"] == record["id"]
+    assert downloaded.status_code == 200
+    assert downloaded.content == contents
+    assert "research-notes.txt" in downloaded.headers["content-disposition"]
+    assert deleted.status_code == 204
+    assert listed_after_delete.json() == []
+    assert missing.status_code == 404
+    assert list((tmp_path / "project-files").glob("*")) == []
+
+
+def test_project_files_enforce_file_type_size_and_project_ownership(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch) as client:
+        project = client.post("/api/v1/projects", json={"name": "Writing"}).json()
+        unsupported = client.post(
+            f"/api/v1/projects/{project['id']}/files",
+            files={"file": ("run.exe", b"not executable", "application/octet-stream")},
+        )
+        oversized = client.post(
+            f"/api/v1/projects/{project['id']}/files",
+            files={"file": ("large.txt", b"x" * (main.MAX_ATTACHMENT_BYTES + 1), "text/plain")},
+        )
+        missing_project = client.post(
+            "/api/v1/projects/PROJ-MISSING/files",
+            files={"file": ("note.txt", b"notes", "text/plain")},
+        )
+
+    assert unsupported.status_code == 415
+    assert oversized.status_code == 413
+    assert missing_project.status_code == 404
+
+
 def test_project_name_must_contain_text(tmp_path, monkeypatch):
     with make_client(tmp_path, monkeypatch) as client:
         blank = client.post("/api/v1/projects", json={"name": "   "})

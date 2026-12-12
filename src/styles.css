@@ -288,6 +288,16 @@ kbd { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 
 .project-bottom { display: flex; align-items: center; justify-content: space-between; margin-top: auto; padding-top: 14px; color: #999b92; font-size: 8px; }
 .project-bottom > span { display: inline-flex; align-items: center; gap: 5px; }
 .project-bottom .circle-arrow { width: 25px; height: 25px; }
+.project-actions { display: flex; align-items: center; gap: 5px; }
+.project-actions button:disabled { cursor: wait; opacity: .55; }
+.project-file-input { display: none; }
+.project-files { margin-top: 10px; border-top: 1px solid #edede7; }
+.project-file-row { display: flex; align-items: center; gap: 5px; min-width: 0; padding: 6px 0; border-bottom: 1px solid #f0efe9; }
+.project-file-download { display: flex; flex: 1; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; border: 0; padding: 0; background: transparent; color: #68745f; text-align: left; cursor: pointer; }
+.project-file-download span { overflow: hidden; font-size: 8px; text-overflow: ellipsis; white-space: nowrap; }
+.project-file-download small { flex: 0 0 auto; color: #999b92; font-size: 7px; }
+.project-file-remove { width: 22px; height: 22px; border: 0; border-radius: 4px; background: transparent; color: #a07d68; font-size: 15px; cursor: pointer; }
+.project-file-remove:hover { background: #f5efea; }
 .project-new { justify-content: center; align-items: center; text-align: center; background: transparent; cursor: pointer; color: #85887e; transition: border-color .16s ease, background .16s ease; }
 .project-new:hover { border-color: #c2cbbb; background: #fafaf5; }
 .new-project-mark { width: 36px; height: 36px; display: grid; place-items: center; border: 1px solid #d8d9d1; border-radius: 50%; color: #75816f; }

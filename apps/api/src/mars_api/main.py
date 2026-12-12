@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from jsonschema import Draft202012Validator, ValidationError as JsonSchemaValidationError
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
@@ -89,6 +89,16 @@ class TaskAttachmentRecord(BaseModel):
     created_at: str
 
 
+class ProjectFileRecord(BaseModel):
+    id: str
+    project_id: str
+    filename: str
+    media_type: str
+    size_bytes: int
+    sha256: str
+    created_at: str
+
+
 class TaskRecord(BaseModel):
     id: str
     title: str
@@ -119,6 +129,7 @@ class TaskLogStatus(BaseModel):
 
 MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024
 MAX_ATTACHMENTS_PER_TASK = 5
+MAX_PROJECT_FILES = 50
 ALLOWED_ATTACHMENT_TYPES = {
     ".csv": {"text/csv", "application/csv", "text/plain", "application/octet-stream"},
     ".docx": {"application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/octet-stream"},
@@ -240,6 +251,21 @@ def initialize_db() -> None:
             )
             """
         )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS project_files (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                sha256 TEXT NOT NULL,
+                storage_key TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+            )
+            """
+        )
         connection.execute("UPDATE tasks SET agent = 'Not assigned' WHERE agent = 'Supervisor'")
 
 
@@ -257,6 +283,10 @@ def row_to_memory(row: sqlite3.Row) -> MemoryRecord:
 
 def row_to_attachment(row: sqlite3.Row) -> TaskAttachmentRecord:
     return TaskAttachmentRecord(**dict(row))
+
+
+def row_to_project_file(row: sqlite3.Row) -> ProjectFileRecord:
+    return ProjectFileRecord(**dict(row))
 
 
 def safe_attachment_filename(value: str | None) -> str:
@@ -702,6 +732,135 @@ def archive_project(project_id: str) -> ProjectRecord:
     if row is None:
         raise HTTPException(status_code=404, detail="Project not found.")
     return row_to_project(row)
+
+
+@app.get("/api/v1/projects/{project_id}/files", response_model=list[ProjectFileRecord])
+def list_project_files(project_id: str, limit: int = 100) -> list[ProjectFileRecord]:
+    bounded_limit = max(1, min(limit, MAX_PROJECT_FILES))
+    with connect_db() as connection:
+        project = connection.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        rows = connection.execute(
+            "SELECT id, project_id, filename, media_type, size_bytes, sha256, created_at FROM project_files WHERE project_id = ? ORDER BY created_at DESC LIMIT ?",
+            (project_id, bounded_limit),
+        ).fetchall()
+    return [row_to_project_file(row) for row in rows]
+
+
+@app.post("/api/v1/projects/{project_id}/files", response_model=ProjectFileRecord, status_code=201)
+async def upload_project_file(project_id: str, file: UploadFile = File(...)) -> ProjectFileRecord:
+    with connect_db() as connection:
+        project = connection.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        count = connection.execute(
+            "SELECT COUNT(*) AS count FROM project_files WHERE project_id = ?", (project_id,)
+        ).fetchone()["count"]
+    if count >= MAX_PROJECT_FILES:
+        raise HTTPException(status_code=409, detail="A project can contain at most 50 files.")
+
+    filename = safe_attachment_filename(file.filename)
+    extension = Path(filename).suffix.lower()
+    media_type = (file.content_type or "application/octet-stream").split(";", 1)[0].strip().lower()
+    if extension not in ALLOWED_ATTACHMENT_TYPES or media_type not in ALLOWED_ATTACHMENT_TYPES[extension]:
+        raise HTTPException(status_code=415, detail="Use a PDF, DOCX, TXT, Markdown, CSV, JSON, PNG, JPEG, HEIC, HEIF, or WebP file.")
+
+    content = await file.read(MAX_ATTACHMENT_BYTES + 1)
+    if not content:
+        raise HTTPException(status_code=422, detail="The selected file is empty.")
+    if len(content) > MAX_ATTACHMENT_BYTES:
+        raise HTTPException(status_code=413, detail="Project files must be 15 MB or smaller.")
+    if not attachment_signature_is_valid(extension, content):
+        raise HTTPException(status_code=415, detail="The file content does not match its extension.")
+
+    file_id = "FILE-" + uuid4().hex[:12].upper()
+    created_at = datetime.now(UTC).isoformat()
+    storage_key = f"project-files/{file_id}{extension}"
+    data_root = DATA_DIR.resolve()
+    project_file_directory = DATA_DIR / "project-files"
+    project_file_directory.mkdir(parents=True, exist_ok=True)
+    resolved_directory = project_file_directory.resolve()
+    try:
+        resolved_directory.relative_to(data_root)
+    except ValueError as exc:
+        raise HTTPException(status_code=500, detail="Project file storage must remain inside the configured data directory.") from exc
+    stored_path = resolved_directory / f"{file_id}{extension}"
+    stored_path.write_bytes(content)
+
+    try:
+        with connect_db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            project = connection.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
+            count = connection.execute(
+                "SELECT COUNT(*) AS count FROM project_files WHERE project_id = ?", (project_id,)
+            ).fetchone()["count"]
+            if project is None:
+                raise HTTPException(status_code=404, detail="Project not found.")
+            if count >= MAX_PROJECT_FILES:
+                raise HTTPException(status_code=409, detail="A project can contain at most 50 files.")
+            connection.execute(
+                "INSERT INTO project_files (id, project_id, filename, media_type, size_bytes, sha256, storage_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (file_id, project_id, filename, media_type, len(content), hashlib.sha256(content).hexdigest(), storage_key, created_at),
+            )
+    except Exception:
+        stored_path.unlink(missing_ok=True)
+        raise
+
+    record = ProjectFileRecord(
+        id=file_id,
+        project_id=project_id,
+        filename=filename,
+        media_type=media_type,
+        size_bytes=len(content),
+        sha256=hashlib.sha256(content).hexdigest(),
+        created_at=created_at,
+    )
+    await event_hub.broadcast({"type": "project.files.updated", "project_id": project_id})
+    return record
+
+
+@app.get("/api/v1/projects/{project_id}/files/{file_id}/download")
+def download_project_file(project_id: str, file_id: str) -> FileResponse:
+    with connect_db() as connection:
+        row = connection.execute(
+            "SELECT storage_key, filename, media_type FROM project_files WHERE project_id = ? AND id = ?",
+            (project_id, file_id),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Project file not found.")
+    data_root = DATA_DIR.resolve()
+    stored_path = (DATA_DIR / row["storage_key"]).resolve()
+    try:
+        stored_path.relative_to(data_root)
+    except ValueError as exc:
+        raise HTTPException(status_code=500, detail="Project file storage path is invalid.") from exc
+    if not stored_path.is_file():
+        raise HTTPException(status_code=404, detail="Project file is missing from local storage.")
+    return FileResponse(stored_path, media_type=row["media_type"], filename=row["filename"])
+
+
+@app.delete("/api/v1/projects/{project_id}/files/{file_id}", status_code=204)
+async def delete_project_file(project_id: str, file_id: str) -> Response:
+    with connect_db() as connection:
+        row = connection.execute(
+            "SELECT storage_key FROM project_files WHERE project_id = ? AND id = ?",
+            (project_id, file_id),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Project file not found.")
+        data_root = DATA_DIR.resolve()
+        stored_path = (DATA_DIR / row["storage_key"]).resolve()
+        try:
+            stored_path.relative_to(data_root)
+        except ValueError as exc:
+            raise HTTPException(status_code=500, detail="Project file storage path is invalid.") from exc
+        stored_path.unlink(missing_ok=True)
+        connection.execute(
+            "DELETE FROM project_files WHERE project_id = ? AND id = ?", (project_id, file_id)
+        )
+    await event_hub.broadcast({"type": "project.files.updated", "project_id": project_id})
+    return Response(status_code=204)
 
 
 @app.get("/api/v1/tasks/{task_id}", response_model=TaskRecord)

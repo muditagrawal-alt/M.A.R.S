@@ -33,7 +33,7 @@ import {
 } from '@phosphor-icons/react'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { archiveMarsProject, cancelMarsTask, createMarsMemory, createMarsProject, createMarsTask, deleteMarsMemory, generateMarsResponse, getMarsApprovals, getMarsCapabilities, getMarsHealth, getMarsIntegrations, getMarsLogs, getMarsMemories, getMarsModelStatus, getMarsProjects, getMarsTasks, subscribeToMarsEvents, toUiTask, updateMarsMemory, type ApiMemory, type ApiModelStatus, type ApiProject, type ApiRegistry } from './api'
+import { archiveMarsProject, cancelMarsTask, createMarsMemory, createMarsProject, createMarsTask, deleteMarsMemory, deleteMarsProjectFile, downloadMarsProjectFile, generateMarsResponse, getMarsApprovals, getMarsCapabilities, getMarsHealth, getMarsIntegrations, getMarsLogs, getMarsMemories, getMarsModelStatus, getMarsProjectFiles, getMarsProjects, getMarsTasks, subscribeToMarsEvents, toUiTask, updateMarsMemory, uploadMarsProjectFile, type ApiMemory, type ApiModelStatus, type ApiProject, type ApiProjectFile, type ApiRegistry } from './api'
 
 type PageKey = 'overview' | 'voice' | 'activity' | 'workspace' | 'integrations' | 'memory' | 'capabilities'
 type TaskStatus = 'Running' | 'Queued' | 'Complete' | 'Cancelled'
@@ -608,7 +608,7 @@ function App() {
             onRemoveEntry={(id) => setConversations((current) => current.filter((entry) => entry.id !== id))}
           />}
           {page === 'activity' && <ActivityScreen tasks={tasks} onToast={notify} onCancelTask={cancelQueuedTask} apiState={apiState} logMessage={activityLogMessage} approvals={approvalRegistry} />}
-          {page === 'workspace' && <WorkspaceScreen projects={projects} onCreateProject={createProject} onArchiveProject={archiveProject} />}
+          {page === 'workspace' && <WorkspaceScreen projects={projects} onCreateProject={createProject} onArchiveProject={archiveProject} onToast={notify} />}
           {page === 'integrations' && <IntegrationsScreen onToast={notify} modelStatus={modelStatus} apiState={apiState} registry={integrationRegistry} />}
           {page === 'memory' && <MemoryScreen memories={memories} apiState={apiState} onSave={saveMemory} onUpdate={updateMemory} onRemove={removeMemory} />}
           {page === 'capabilities' && <CapabilitiesScreen onToast={notify} registry={capabilityRegistry} />}
@@ -893,10 +893,44 @@ function ActivityScreen({ tasks, onToast, onCancelTask, apiState, logMessage, ap
   )
 }
 
-function WorkspaceScreen({ projects, onCreateProject, onArchiveProject }: { projects: ApiProject[]; onCreateProject: (name: string, description: string) => Promise<boolean>; onArchiveProject: (projectId: string) => void }) {
+function WorkspaceScreen({ projects, onCreateProject, onArchiveProject, onToast }: {
+  projects: ApiProject[]
+  onCreateProject: (name: string, description: string) => Promise<boolean>
+  onArchiveProject: (projectId: string) => void
+  onToast: (message: string) => void
+}) {
   const [formOpen, setFormOpen] = useState(false)
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
+  const [filesByProject, setFilesByProject] = useState<Record<string, ApiProjectFile[]>>({})
+  const [filesLoaded, setFilesLoaded] = useState<Record<string, boolean>>({})
+  const [uploadingProjectId, setUploadingProjectId] = useState<string | null>(null)
+  const fileInputs = useRef<Record<string, HTMLInputElement | null>>({})
+  const projectIdsKey = projects.map((project) => project.id).join('|')
+
+  useEffect(() => {
+    let active = true
+    void Promise.all(projects.map(async (project) => {
+      try {
+        return [project.id, await getMarsProjectFiles(project.id)] as const
+      } catch {
+        return [project.id, null] as const
+      }
+    })).then((results) => {
+      if (!active) return
+      const nextFiles: Record<string, ApiProjectFile[]> = {}
+      const nextLoaded: Record<string, boolean> = {}
+      for (const [projectId, records] of results) {
+        nextLoaded[projectId] = true
+        if (records) {
+          nextFiles[projectId] = records
+        }
+      }
+      setFilesByProject((current) => ({ ...current, ...nextFiles }))
+      setFilesLoaded((current) => ({ ...current, ...nextLoaded }))
+    })
+    return () => { active = false }
+  }, [projectIdsKey])
 
   const submitProject = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -909,10 +943,41 @@ function WorkspaceScreen({ projects, onCreateProject, onArchiveProject }: { proj
     }
   }
 
+  const uploadProjectFile = async (projectId: string, file: File) => {
+    setUploadingProjectId(projectId)
+    try {
+      const record = await uploadMarsProjectFile(projectId, file)
+      setFilesByProject((current) => ({ ...current, [projectId]: [record, ...(current[projectId] ?? [])] }))
+      setFilesLoaded((current) => ({ ...current, [projectId]: true }))
+      onToast(`${record.filename} saved on the MARS host. It is not sent to a model automatically.`)
+    } catch (error) {
+      onToast(error instanceof Error ? error.message : 'The project file could not be uploaded.')
+    } finally {
+      setUploadingProjectId(null)
+    }
+  }
+
+  const removeProjectFile = async (projectId: string, file: ApiProjectFile) => {
+    try {
+      await deleteMarsProjectFile(projectId, file.id)
+      setFilesByProject((current) => ({
+        ...current,
+        [projectId]: (current[projectId] ?? []).filter((entry) => entry.id !== file.id),
+      }))
+      onToast(`${file.filename} removed from the MARS host.`)
+    } catch {
+      onToast('The project file could not be removed. Refresh the workspace and try again.')
+    }
+  }
+
+  const fileSize = (bytes: number) => bytes < 1024 * 1024
+    ? `${Math.max(1, Math.round(bytes / 1024))} KB`
+    : `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+
   return (
     <div className="screen">
-      <PageHeading eyebrow="PROJECTS & CONTEXT" title="Workspace" description="Create and archive local project records. Files, research reports, and generated assets are not connected yet." action={{ label: formOpen ? 'Close form' : 'New project', onClick: () => setFormOpen((open) => !open) }} />
-      <div className="workspace-summary"><div className="workspace-summary-copy"><span className="summary-eyebrow">LOCAL PROJECTS</span><h2>{projects.length ? `${projects.length} project${projects.length === 1 ? '' : 's'} in your workspace.` : 'Start with a project.'}</h2><p>Project names and descriptions are stored in the local M.A.R.S database. Files and generated assets will be added when their services are connected.</p></div><div className="workspace-orbit" aria-hidden="true"><div /><span /></div></div>
+      <PageHeading eyebrow="PROJECTS & CONTEXT" title="Workspace" description="Create projects and keep their source files on your MARS host. Research reports and generated assets need their services connected." action={{ label: formOpen ? 'Close form' : 'New project', onClick: () => setFormOpen((open) => !open) }} />
+      <div className="workspace-summary"><div className="workspace-summary-copy"><span className="summary-eyebrow">LOCAL PROJECTS</span><h2>{projects.length ? `${projects.length} project${projects.length === 1 ? '' : 's'} in your workspace.` : 'Start with a project.'}</h2><p>Project names, descriptions, and uploaded files stay in the local M.A.R.S database. Files are not sent to a model automatically.</p></div><div className="workspace-orbit" aria-hidden="true"><div /><span /></div></div>
       {formOpen && <form className="project-form content-section" onSubmit={submitProject}>
         <label>Project name<input autoFocus required maxLength={120} value={name} onChange={(event) => setName(event.target.value)} placeholder="For example, M.A.R.S mobile app" /></label>
         <label>Description<textarea maxLength={2000} value={description} onChange={(event) => setDescription(event.target.value)} placeholder="What is this project about?" /></label>
@@ -922,12 +987,17 @@ function WorkspaceScreen({ projects, onCreateProject, onArchiveProject }: { proj
         {projects.map((project, index) => <article className={'project-card' + (index === 0 && project.status === 'active' ? ' project-featured' : '')} key={project.id}>
           <div className="project-top"><span className={'project-icon' + (project.status === 'archived' ? ' muted-icon' : '')}><FolderOpen size={18} /></span><span className={'project-state' + (project.status === 'archived' ? ' example-state' : '')}><i className="status-dot" />{project.status}</span></div>
           <div className="project-content"><span className="project-type">LOCAL PROJECT · {project.status.toUpperCase()}</span><h2>{project.name}</h2><p>{project.description || 'No description provided.'}</p></div>
-          <div className="project-bottom"><span><FileText size={14} /> Files not connected</span>{project.status === 'active' && <button className="archive-project-button" onClick={() => onArchiveProject(project.id)}>Archive</button>}</div>
+          <div className="project-bottom"><span><FileText size={14} />{filesLoaded[project.id] ? `${(filesByProject[project.id] ?? []).length} file${(filesByProject[project.id] ?? []).length === 1 ? '' : 's'}` : 'Loading files'}</span><div className="project-actions">
+            <input ref={(element) => { fileInputs.current[project.id] = element }} className="project-file-input" type="file" accept=".csv,.docx,.heic,.heif,.jpeg,.jpg,.json,.md,.pdf,.png,.txt,.webp" onChange={(event) => { const file = event.currentTarget.files?.[0]; if (file) void uploadProjectFile(project.id, file); event.currentTarget.value = '' }} />
+            {project.status === 'active' && <button className="archive-project-button" disabled={uploadingProjectId === project.id} onClick={() => fileInputs.current[project.id]?.click()}>{uploadingProjectId === project.id ? 'Uploading…' : 'Add file'}</button>}
+            {project.status === 'active' && <button className="archive-project-button" onClick={() => onArchiveProject(project.id)}>Archive</button>}
+          </div></div>
+          {(filesByProject[project.id] ?? []).length > 0 && <div className="project-files">{filesByProject[project.id].map((file) => <div className="project-file-row" key={file.id}><button className="project-file-download" onClick={() => downloadMarsProjectFile(project.id, file.id)}><span>{file.filename}</span><small>{fileSize(file.size_bytes)}</small></button><button className="project-file-remove" aria-label={`Remove ${file.filename}`} onClick={() => void removeProjectFile(project.id, file)}>×</button></div>)}</div>}
         </article>)}
         {!projects.length && <div className="project-empty"><EmptyState title="No projects yet" detail="Create a project to start keeping its context in M.A.R.S." /></div>}
         <button className="project-card project-new" onClick={() => setFormOpen(true)}><span className="new-project-mark"><Plus size={21} /></span><strong>New project</strong><span>Save local project context</span></button>
       </div>
-      <div className="workspace-note"><ShieldCheck size={16} /><span>Project records stay on this host. Project files and project-specific memory are not connected; personal preferences sync through the host.</span></div>
+      <div className="workspace-note"><ShieldCheck size={16} /><span>Project files stay on this host and are not sent to a model automatically. Project-specific memory and generated asset workflows are not connected; personal preferences sync through the host.</span></div>
     </div>
   )
 }
