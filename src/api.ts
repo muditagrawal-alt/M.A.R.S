@@ -12,7 +12,7 @@ export type ApiTask = {
 export type ApiModelProviderStatus = {
   provider: string
   model: string
-  role: 'primary' | 'fallback'
+  role: 'primary' | 'fallback' | 'optional'
   configured: boolean
   enabled: boolean
 }

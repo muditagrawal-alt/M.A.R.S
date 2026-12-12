@@ -864,7 +864,7 @@ function IntegrationsScreen({ onToast, modelStatus, apiState, registry }: { onTo
           <div className="provider-usage" role="progressbar" aria-label="Today's model token allowance" aria-valuemin={0} aria-valuemax={modelStatus.daily_token_limit} aria-valuenow={modelStatus.tokens_today}><span style={{ width: `${Math.min(100, modelStatus.daily_token_limit ? modelStatus.tokens_today / modelStatus.daily_token_limit * 100 : 0)}%` }} /></div>
           <div className="provider-list">{modelStatus.providers.map((provider) => {
             const active = provider.configured && provider.enabled
-            const state = !provider.configured ? 'Not configured' : active ? provider.role === 'primary' ? 'Enabled · primary' : 'Enabled fallback' : 'Configured · disabled'
+            const state = !provider.configured ? 'Not configured' : active ? provider.role === 'primary' ? 'Enabled · primary' : 'Enabled fallback' : provider.role === 'optional' ? 'Configured · selectable' : 'Configured · disabled'
             return <div className="provider-row" key={provider.provider}><div><strong>{provider.provider}</strong><span>{provider.model}</span></div><span className={active ? 'available-state' : 'unavailable-state'}>{state}</span></div>
           })}</div>
         </> : <div className="provider-unavailable">{apiState === 'connected' ? 'Provider status could not be loaded from the local API.' : 'Start the local API to see configured providers and usage.'}</div>}

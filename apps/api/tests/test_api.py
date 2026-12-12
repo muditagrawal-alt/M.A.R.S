@@ -18,6 +18,7 @@ from mars_api.models import (
     GroqProvider,
     ModelGateway,
     ModelProviderError,
+    NvidiaProvider,
     ProviderResult,
     TokenUsage,
 )
@@ -499,6 +500,9 @@ def test_gateway_does_not_fallback_after_non_retryable_primary_error():
 
 
 def test_gateway_environment_configures_fallback_but_keeps_it_opt_in(monkeypatch):
+    monkeypatch.delenv("MARS_PRIMARY_PROVIDER", raising=False)
+    monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    monkeypatch.delenv("MARS_NVIDIA_MODEL", raising=False)
     monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
     monkeypatch.setenv("MARS_GEMINI_MODEL", "primary-model")
     monkeypatch.setenv("GROQ_API_KEY", "fake-groq-key")
@@ -521,6 +525,69 @@ def test_gateway_environment_configures_fallback_but_keeps_it_opt_in(monkeypatch
     enabled_gateway = ModelGateway.from_env()
     assert enabled_gateway.fallback_enabled is True
     assert enabled_gateway.providers_status()[1].enabled is True
+
+
+def test_nvidia_nim_adapter_uses_openai_compatible_endpoint_and_json_schema(monkeypatch):
+    calls = []
+    schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
+
+    def fake_urlopen(request, timeout):
+        calls.append((request, timeout, json.loads(request.data)))
+        response = {
+            "choices": [{"message": {"content": '{"ok":true}'}}],
+            "usage": {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11},
+        }
+        return BytesIO(json.dumps(response).encode("utf-8"))
+
+    monkeypatch.setattr(model_adapters, "urlopen", fake_urlopen)
+    result = NvidiaProvider("fake-nvidia-key").generate("Return JSON.", "meta/test-model", 80, schema)
+
+    request, timeout, body = calls[0]
+    assert request.full_url == NvidiaProvider.endpoint
+    assert request.get_header("Authorization") == "Bearer fake-nvidia-key"
+    assert timeout == 45
+    assert body["model"] == "meta/test-model"
+    assert body["stream"] is False
+    assert body["response_format"]["json_schema"]["schema"] == schema
+    assert result.text == '{"ok":true}'
+    assert result.usage == TokenUsage(input_tokens=8, output_tokens=3, total_tokens=11)
+
+
+def test_nvidia_is_only_selected_when_explicitly_configured_in_environment(monkeypatch):
+    monkeypatch.setenv("NVIDIA_API_KEY", "fake-nvidia-key")
+    monkeypatch.setenv("MARS_PRIMARY_PROVIDER", "nvidia")
+    monkeypatch.setenv("MARS_NVIDIA_MODEL", "meta/test-model")
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("MARS_GROQ_MODEL", raising=False)
+
+    gateway = ModelGateway.from_env()
+    statuses = {provider.provider: provider for provider in gateway.providers_status()}
+
+    assert gateway.active_provider == "nvidia"
+    assert gateway.active_model == "meta/test-model"
+    assert isinstance(gateway.provider, NvidiaProvider)
+    assert statuses["nvidia"].configured is True
+    assert statuses["nvidia"].enabled is True
+    assert statuses["gemini"].configured is True
+    assert statuses["gemini"].enabled is False
+
+
+def test_nvidia_api_key_alone_does_not_route_voice_messages_to_nvidia(monkeypatch):
+    monkeypatch.delenv("MARS_PRIMARY_PROVIDER", raising=False)
+    monkeypatch.setenv("NVIDIA_API_KEY", "fake-nvidia-key")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("MARS_GROQ_MODEL", raising=False)
+
+    gateway = ModelGateway.from_env()
+    statuses = {provider.provider: provider for provider in gateway.providers_status()}
+
+    assert gateway.configured is False
+    assert gateway.provider is None
+    assert gateway.active_provider == "gemini"
+    assert statuses["nvidia"].configured is True
+    assert statuses["nvidia"].enabled is False
 
 
 def test_generation_enforces_daily_token_allowance_before_provider_call(tmp_path, monkeypatch):

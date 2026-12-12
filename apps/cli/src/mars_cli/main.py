@@ -172,6 +172,10 @@ def models_status(ctx: typer.Context) -> None:
         fallback_state = "enabled" if fallback["enabled"] else "disabled"
         configured = "configured" if fallback["configured"] else "not configured"
         table.add_row("Fallback", f"{fallback['provider']} · {fallback['model']} · {configured}, {fallback_state}")
+    for provider in status.get("providers", []):
+        if provider.get("role") == "optional":
+            configured = "configured" if provider["configured"] else "not configured"
+            table.add_row("Optional provider", f"{provider['provider']} · {provider['model']} · {configured}")
     table.add_row("Requests today", str(status["requests_today"]))
     table.add_row("Input tokens today", str(status["input_tokens_today"]))
     table.add_row("Output tokens today", str(status["output_tokens_today"]))

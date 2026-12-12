@@ -443,7 +443,7 @@ def generate_text(payload: GenerateRequest) -> GenerateResponse:
     if not model_gateway.configured:
         raise HTTPException(
             status_code=503,
-            detail="No enabled model provider is configured. Configure Gemini or enable a backend fallback.",
+            detail="No enabled model provider is configured. Configure Gemini or NVIDIA, or enable a backend fallback.",
         )
 
     max_output_tokens = model_gateway.output_token_limit(payload.max_output_tokens)
@@ -467,7 +467,7 @@ def generate_text(payload: GenerateRequest) -> GenerateResponse:
         except ModelNotConfiguredError as exc:
             raise HTTPException(
                 status_code=503,
-                detail="No enabled model provider is configured. Configure Gemini or enable a backend fallback.",
+                detail="No enabled model provider is configured. Configure Gemini or NVIDIA, or enable a backend fallback.",
             ) from exc
         except ModelProviderError as exc:
             if exc.status_code == 429:

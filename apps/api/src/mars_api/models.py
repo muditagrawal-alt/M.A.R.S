@@ -60,7 +60,7 @@ class GenerateResponse(BaseModel):
 class ModelProviderStatus(BaseModel):
     provider: str
     model: str
-    role: Literal["primary", "fallback"]
+    role: Literal["primary", "fallback", "optional"]
     configured: bool
     enabled: bool
 
@@ -195,6 +195,7 @@ class GeminiProvider:
 
 class GroqProvider:
     endpoint = "https://api.groq.com/openai/v1/chat/completions"
+    display_name = "Groq"
 
     def __init__(self, api_key: str, timeout_seconds: float = 45) -> None:
         self.api_key = api_key
@@ -211,6 +212,7 @@ class GroqProvider:
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "max_tokens": max_output_tokens,
+            "stream": False,
         }
         if response_schema is not None:
             body["response_format"] = {
@@ -238,13 +240,13 @@ class GroqProvider:
                 pass
             retryable = exc.code in {408, 409, 429, 500, 502, 503, 504}
             raise ModelProviderError(
-                "Groq request failed.",
+                f"{self.display_name} request failed.",
                 status_code=exc.code,
                 retry_after=retry_after,
                 retryable=retryable,
             ) from exc
         except (TimeoutError, URLError, OSError) as exc:
-            raise ModelProviderError("Groq request failed.", retryable=True) from exc
+            raise ModelProviderError(f"{self.display_name} request failed.", retryable=True) from exc
 
         try:
             text = payload["choices"][0]["message"]["content"]
@@ -258,7 +260,12 @@ class GroqProvider:
             )
             return ProviderResult(text=text, usage=usage)
         except (KeyError, IndexError, TypeError, ValueError) as exc:
-            raise ModelProviderError("Groq returned an invalid response.") from exc
+            raise ModelProviderError(f"{self.display_name} returned an invalid response.") from exc
+
+
+class NvidiaProvider(GroqProvider):
+    endpoint = "https://integrate.api.nvidia.com/v1/chat/completions"
+    display_name = "NVIDIA NIM"
 
 
 class ModelGateway:
@@ -272,16 +279,38 @@ class ModelGateway:
         fallback_model: str | None = None,
         fallback_enabled: bool = False,
         daily_token_limit: int = 100_000,
+        primary_provider_name: Literal["gemini", "nvidia"] = "gemini",
+        gemini_configured: bool | None = None,
+        nvidia_configured: bool | None = None,
+        gemini_model: str = "gemini-3.8-flash",
+        nvidia_model: str = "meta/llama-3.1-70b-instruct",
     ) -> None:
         self.model = model
         self.max_output_tokens = max(1, min(max_output_tokens, 32_768))
         self.daily_token_limit = max(1, min(daily_token_limit, 10_000_000))
+        self.primary_provider_name = primary_provider_name
+        self.gemini_model = model if primary_provider_name == "gemini" else gemini_model
+        self.nvidia_model = model if primary_provider_name == "nvidia" else nvidia_model
         self.provider: ModelProvider | None = provider
         self.fallback_provider = fallback_provider
         self.fallback_model = fallback_model or ""
         self.fallback_enabled = fallback_enabled
         if self.provider is None and api_key:
-            self.provider = GeminiProvider(api_key)
+            self.provider = (
+                NvidiaProvider(api_key)
+                if self.primary_provider_name == "nvidia"
+                else GeminiProvider(api_key)
+            )
+        self.gemini_configured = (
+            self.provider is not None and self.primary_provider_name == "gemini"
+            if gemini_configured is None
+            else gemini_configured
+        )
+        self.nvidia_configured = (
+            self.provider is not None and self.primary_provider_name == "nvidia"
+            if nvidia_configured is None
+            else nvidia_configured
+        )
 
     @classmethod
     def from_env(cls) -> ModelGateway:
@@ -298,14 +327,27 @@ class ModelGateway:
         }
         fallback_key = os.getenv("GROQ_API_KEY", "").strip()
         fallback_model = os.getenv("MARS_GROQ_MODEL", "").strip()
+        primary_provider_name = os.getenv("MARS_PRIMARY_PROVIDER", "gemini").strip().lower()
+        if primary_provider_name not in {"gemini", "nvidia"}:
+            primary_provider_name = "gemini"
+        gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+        nvidia_key = os.getenv("NVIDIA_API_KEY", "").strip()
+        gemini_model = os.getenv("MARS_GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
+        nvidia_model = os.getenv("MARS_NVIDIA_MODEL", "meta/llama-3.1-70b-instruct").strip() or "meta/llama-3.1-70b-instruct"
+        model = nvidia_model if primary_provider_name == "nvidia" else gemini_model
         return cls(
-            api_key=os.getenv("GEMINI_API_KEY", "").strip() or None,
-            model=os.getenv("MARS_GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash",
+            api_key=(nvidia_key if primary_provider_name == "nvidia" else gemini_key) or None,
+            model=model,
             max_output_tokens=max_output_tokens,
             fallback_provider=GroqProvider(fallback_key) if fallback_key and fallback_model else None,
             fallback_model=fallback_model,
             fallback_enabled=fallback_enabled,
             daily_token_limit=daily_token_limit,
+            primary_provider_name=primary_provider_name,
+            gemini_configured=bool(gemini_key),
+            nvidia_configured=bool(nvidia_key),
+            gemini_model=gemini_model,
+            nvidia_model=nvidia_model,
         )
 
     @property
@@ -315,10 +357,10 @@ class ModelGateway:
     @property
     def active_provider(self) -> str:
         if self.provider is not None:
-            return "gemini"
+            return self.primary_provider_name
         if self.fallback_enabled and self.fallback_provider is not None:
             return "groq"
-        return "gemini"
+        return self.primary_provider_name
 
     @property
     def active_model(self) -> str:
@@ -337,10 +379,10 @@ class ModelGateway:
         return [
             ModelProviderStatus(
                 provider="gemini",
-                model=self.model,
-                role="primary",
-                configured=self.provider is not None,
-                enabled=True,
+                model=self.gemini_model,
+                role="primary" if self.primary_provider_name == "gemini" else "optional",
+                configured=self.gemini_configured,
+                enabled=self.provider is not None and self.primary_provider_name == "gemini",
             ),
             ModelProviderStatus(
                 provider="groq",
@@ -348,6 +390,13 @@ class ModelGateway:
                 role="fallback",
                 configured=self.fallback_provider is not None,
                 enabled=self.fallback_enabled,
+            ),
+            ModelProviderStatus(
+                provider="nvidia",
+                model=self.nvidia_model,
+                role="primary" if self.primary_provider_name == "nvidia" else "optional",
+                configured=self.nvidia_configured,
+                enabled=self.provider is not None and self.primary_provider_name == "nvidia",
             ),
         ]
 
@@ -371,7 +420,7 @@ class ModelGateway:
         max_output_tokens = self.output_token_limit(requested_max_output_tokens)
         try:
             result = self.provider.generate(prompt, self.model, max_output_tokens, response_schema)
-            return ProviderResult(result.text, result.usage, "gemini", self.model)
+            return ProviderResult(result.text, result.usage, self.primary_provider_name, self.model)
         except ModelProviderError as exc:
             if not (self.fallback_enabled and self.fallback_provider is not None and exc.retryable):
                 raise

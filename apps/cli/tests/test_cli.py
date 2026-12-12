@@ -216,6 +216,13 @@ def test_models_status_displays_provider_configuration_and_usage(monkeypatch):
                         "configured": False,
                         "enabled": False,
                     },
+                    {
+                        "provider": "nvidia",
+                        "model": "meta/llama-3.1-70b-instruct",
+                        "role": "optional",
+                        "configured": True,
+                        "enabled": False,
+                    },
                 ],
                 "requests_today": 2,
                 "input_tokens_today": 12,
@@ -228,6 +235,8 @@ def test_models_status_displays_provider_configuration_and_usage(monkeypatch):
 
     assert result.exit_code == 0
     assert "gemini-3.8-flash" in result.stdout
+    assert "nvidia" in result.stdout
+    assert "Optional provider" in result.stdout
     assert "NOT CONFIGURED" in result.stdout
     assert "30" in result.stdout
     assert "42 / 100000" in result.stdout
