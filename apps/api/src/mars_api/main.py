@@ -6,6 +6,7 @@ import sqlite3
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -28,7 +29,7 @@ class TaskRecord(BaseModel):
     id: str
     title: str
     detail: str
-    status: str
+    status: Literal["queued", "running", "complete", "cancelled"]
     agent: str
     created_at: str
 
@@ -168,6 +169,39 @@ async def create_task(payload: TaskCreate) -> TaskRecord:
         )
     await event_hub.broadcast({"type": "task.created", "task": task.model_dump()})
     return task
+
+
+@app.post("/api/v1/tasks/{task_id}/cancel", response_model=TaskRecord)
+async def cancel_task(task_id: str) -> TaskRecord:
+    with connect_db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            "SELECT id, title, detail, status, agent, created_at FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Task not found.")
+
+        task = row_to_task(row)
+        if task.status == "cancelled":
+            return task
+        if task.status != "queued":
+            raise HTTPException(status_code=409, detail="Only queued tasks can be cancelled.")
+
+        updated_detail = "Cancelled by user before execution."
+        connection.execute(
+            "UPDATE tasks SET status = ?, detail = ? WHERE id = ? AND status = ?",
+            ("cancelled", updated_detail, task_id, "queued"),
+        )
+        updated_row = connection.execute(
+            "SELECT id, title, detail, status, agent, created_at FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+
+    assert updated_row is not None
+    updated_task = row_to_task(updated_row)
+    await event_hub.broadcast({"type": "task.updated", "task": updated_task.model_dump()})
+    return updated_task
 
 
 @app.websocket("/ws")

@@ -145,6 +145,8 @@ kbd { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 
 .task-status.complete i { background: #7a9a80; }
 .task-status.queued { background: #f5f0e6; color: #907447; }
 .task-status.queued i { background: #b08a4c; }
+.task-status.cancelled { background: #f3eeeb; color: #8c6a5a; }
+.task-status.cancelled i { background: #a9806c; }
 .task-meta { display: flex; align-items: center; gap: 9px; color: #92948b; font-size: 9px; }
 .task-meta > span { display: inline-flex; align-items: center; gap: 5px; }
 .agent-marker { width: 15px; height: 15px; display: grid; place-items: center; border-radius: 50%; background: #e5e9df; color: #697660; font-family: Georgia, serif; font-size: 8px; }
@@ -224,6 +226,7 @@ kbd { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 
 .activity-marker.running span { width: 6px; height: 6px; border-radius: 50%; background: #90a981; }
 .activity-marker.complete { border-color: #dce5dd; background: #eff4ef; color: #6d8972; }
 .activity-marker.queued { background: #f6f2e9; color: #9a8159; }
+.activity-marker.cancelled { border-color: #eadfd8; background: #f6f0ed; color: #9b7766; }
 .activity-connector { position: absolute; z-index: 1; left: 14px; top: 49px; bottom: -1px; width: 1px; background: #e9e9e2; }
 .activity-row-content { flex: 1; min-width: 0; }
 .activity-title-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
@@ -234,6 +237,8 @@ kbd { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 
 .activity-row-meta span + span::before { content: ""; position: absolute; left: -7px; top: 50%; width: 2px; height: 2px; border-radius: 50%; background: #c3c5bc; }
 .row-menu { width: 28px; height: 28px; flex: 0 0 auto; display: grid; place-items: center; border: 1px solid transparent; border-radius: 4px; background: transparent; color: #9a9c94; cursor: pointer; }
 .row-menu:hover { border-color: var(--line); background: #f6f5f0; }
+.cancel-task { min-height: 29px; flex: 0 0 auto; display: inline-flex; align-items: center; gap: 5px; border: 1px solid #e5ddd5; border-radius: 4px; padding: 0 8px; background: #fbf8f4; color: #8c6958; font-size: 9px; cursor: pointer; }
+.cancel-task:hover { border-color: #d7c5b9; background: #f5eee8; }
 .activity-progress { max-width: 420px; margin-top: 13px; }
 .approval-empty { display: flex; align-items: center; gap: 13px; padding: 17px 20px; margin-top: 16px; }
 .approval-symbol { width: 34px; height: 34px; display: grid; place-items: center; border-radius: 5px; background: #eff2ea; color: #75816c; }

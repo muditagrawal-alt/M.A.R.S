@@ -111,3 +111,23 @@ def test_task_inspect_fetches_and_displays_task_details(monkeypatch):
     assert "Review this project" in result.stdout
     assert "Saved locally." in result.stdout
     assert calls == [("GET", "http://127.0.0.1:8000/api/v1/tasks/TASK-1234ABCD")]
+
+
+def test_task_cancel_posts_to_local_api(monkeypatch):
+    calls = []
+
+    def fake_request(method, url, **kwargs):
+        calls.append((method, url))
+        return response(
+            method,
+            url,
+            {"id": "TASK-1234ABCD", "title": "Review this project", "status": "cancelled"},
+        )
+
+    monkeypatch.setattr(main.httpx, "request", fake_request)
+    result = runner.invoke(main.app, ["task", "cancel", "TASK-1234ABCD"])
+
+    assert result.exit_code == 0
+    assert "TASK-1234ABCD" in result.stdout
+    assert "Cancelled" in result.stdout
+    assert calls == [("POST", "http://127.0.0.1:8000/api/v1/tasks/TASK-1234ABCD/cancel")]

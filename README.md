@@ -24,7 +24,7 @@ npm run dev
 
 The API binds to `127.0.0.1` and stores preview tasks in `data/mars-experience.sqlite3`. It only saves tasks; the Supervisor and execution services are not connected yet. Keep it on loopback; remote access and authentication belong to a later secured phase.
 
-To use the command-line interface, run `npm run cli -- status`, `npm run cli -- doctor`, `npm run cli -- task list`, `npm run cli -- task inspect <task-id>`, or `npm run cli -- task add "Review this project"`.
+To use the command-line interface, run `npm run cli -- status`, `npm run cli -- doctor`, `npm run cli -- task list`, `npm run cli -- task inspect <task-id>`, `npm run cli -- task add "Review this project"`, or `npm run cli -- task cancel <task-id>`.
 
 ## Run the native desktop app
 
@@ -42,4 +42,4 @@ Model-provider credentials will belong in the backend environment when the Model
 
 ## Current scope
 
-The desktop screens, local task API, WebSocket task events, and CLI are implemented as the first Experience Plane slice. The API supports task creation, listing, and inspection; the CLI exposes the same local task flow and can check local service health. The web preview uses host speech support when available; the macOS app routes voice input through Apple's on-device Speech framework after microphone and speech permissions are granted. Native voice recognition currently requires macOS 13 or later. Task planning and execution, application integrations, cross-device memory, and approval enforcement remain future slices. The UI labels preview data and unavailable connections rather than presenting them as live.
+The desktop screens, local task API, WebSocket task events, and CLI are implemented as the first Experience Plane slice. The API supports task creation, listing, inspection, and cancellation while a task is queued; the CLI exposes the same local task flow and can check local service health. The web preview uses host speech support when available; the macOS app routes voice input through Apple's on-device Speech framework after microphone and speech permissions are granted. Native voice recognition currently requires macOS 13 or later. Task planning and execution, application integrations, cross-device memory, and approval enforcement remain future slices. The UI labels preview data and unavailable connections rather than presenting them as live.

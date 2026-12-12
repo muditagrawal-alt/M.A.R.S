@@ -31,10 +31,10 @@ import {
 } from '@phosphor-icons/react'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { createMarsTask, getMarsHealth, getMarsTasks, subscribeToMarsEvents, toUiTask } from './api'
+import { cancelMarsTask, createMarsTask, getMarsHealth, getMarsTasks, subscribeToMarsEvents, toUiTask } from './api'
 
 type PageKey = 'overview' | 'activity' | 'workspace' | 'integrations' | 'memory' | 'capabilities'
-type TaskStatus = 'Running' | 'Queued' | 'Complete'
+type TaskStatus = 'Running' | 'Queued' | 'Complete' | 'Cancelled'
 type Task = {
   id: string
   title: string
@@ -207,6 +207,16 @@ function App() {
     setPage('activity')
   }
 
+  const cancelQueuedTask = async (task: Task) => {
+    try {
+      const cancelled = await cancelMarsTask(task.id)
+      setTasks((current) => current.map((item) => item.id === task.id ? toUiTask(cancelled) : item))
+      notify('Queued task cancelled.')
+    } catch {
+      notify('This task could not be cancelled. Refresh the task history and try again.')
+    }
+  }
+
   const toggleListening = async () => {
     if (isListening) {
       if (nativeVoiceActiveRef.current) {
@@ -364,7 +374,7 @@ function App() {
               apiState={apiState}
             />
           )}
-          {page === 'activity' && <ActivityScreen tasks={tasks} onToast={notify} apiState={apiState} />}
+          {page === 'activity' && <ActivityScreen tasks={tasks} onToast={notify} onCancelTask={cancelQueuedTask} apiState={apiState} />}
           {page === 'workspace' && <WorkspaceScreen onNavigate={setPage} />}
           {page === 'integrations' && <IntegrationsScreen onToast={notify} />}
           {page === 'memory' && <MemoryScreen memories={memories} onSave={saveMemory} onRemove={removeMemory} />}
@@ -539,7 +549,7 @@ function TaskCard({ task }: { task: Task }) {
   )
 }
 
-function ActivityScreen({ tasks, onToast, apiState }: { tasks: Task[]; onToast: (message: string) => void; apiState: 'checking' | 'connected' | 'offline' }) {
+function ActivityScreen({ tasks, onToast, onCancelTask, apiState }: { tasks: Task[]; onToast: (message: string) => void; onCancelTask: (task: Task) => void; apiState: 'checking' | 'connected' | 'offline' }) {
   const [filter, setFilter] = useState<'All' | TaskStatus>('All')
   const visibleTasks = filter === 'All' ? tasks : tasks.filter((task) => task.status === filter)
   return (
@@ -547,15 +557,17 @@ function ActivityScreen({ tasks, onToast, apiState }: { tasks: Task[]; onToast: 
       <PageHeading eyebrow="TASK HISTORY" title="Activity" description="Follow task progress and review decisions as M.A.R.S works." />
       <div className="activity-toolbar">
         <div className="filter-tabs" role="tablist" aria-label="Filter activity">
-          {(['All', 'Running', 'Queued', 'Complete'] as const).map((option) => <button role="tab" aria-selected={filter === option} className={filter === option ? 'selected' : ''} key={option} onClick={() => setFilter(option)}>{option}</button>)}
+          {(['All', 'Running', 'Queued', 'Complete', 'Cancelled'] as const).map((option) => <button role="tab" aria-selected={filter === option} className={filter === option ? 'selected' : ''} key={option} onClick={() => setFilter(option)}>{option}</button>)}
         </div>
         <span className="preview-note"><i className="status-dot" />{apiState === 'connected' ? 'Live task data' : 'Sample activity'}</span>
       </div>
       <section className="activity-list">
         {visibleTasks.map((task, index) => <div className="activity-row" key={task.id}>
-          <div className={'activity-marker ' + task.status.toLowerCase()}>{task.status === 'Complete' ? <Check size={14} weight="bold" /> : task.status === 'Running' ? <span /> : <Clock size={14} />}</div>
+          <div className={'activity-marker ' + task.status.toLowerCase()}>{task.status === 'Complete' ? <Check size={14} weight="bold" /> : task.status === 'Cancelled' ? <X size={14} /> : task.status === 'Running' ? <span /> : <Clock size={14} />}</div>
           <div className="activity-row-content"><div className="activity-title-line"><h2>{task.title}</h2><span className={'task-status ' + task.status.toLowerCase()}><i />{task.status}</span></div><p>{task.detail}</p><div className="activity-row-meta"><span>{task.id}</span><span>{task.agent}</span><span>{task.time}</span></div>{task.progress !== undefined && <div className="task-progress activity-progress"><span style={{ width: task.progress + '%' }} /></div>}</div>
-          <button className="row-menu" aria-label={'More options for ' + task.title} onClick={() => onToast('Task controls will connect to the backend task service.')}><DotsThree size={20} /></button>
+          {task.status === 'Queued' && apiState === 'connected'
+            ? <button className="cancel-task" aria-label={'Cancel queued task: ' + task.title} title="Cancel queued task" onClick={() => onCancelTask(task)}><X size={14} />Cancel</button>
+            : <button className="row-menu" aria-label={'More options for ' + task.title} onClick={() => onToast('No additional task controls are available for this item.')}><DotsThree size={20} /></button>}
           {index < visibleTasks.length - 1 && <span className="activity-connector" />}
         </div>)}
         {!visibleTasks.length && <EmptyState title="Nothing in this filter" detail="New task activity will appear here." />}

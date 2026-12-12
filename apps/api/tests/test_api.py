@@ -54,6 +54,34 @@ def test_task_can_be_inspected_and_unknown_ids_return_not_found(tmp_path, monkey
     assert missing.json()["detail"] == "Task not found."
 
 
+def test_queued_task_can_be_cancelled_and_cancellation_is_idempotent(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch) as client:
+        created = client.post("/api/v1/tasks", json={"objective": "Prepare a draft"}).json()
+        cancelled = client.post(f"/api/v1/tasks/{created['id']}/cancel")
+        repeated = client.post(f"/api/v1/tasks/{created['id']}/cancel")
+        inspected = client.get(f"/api/v1/tasks/{created['id']}")
+
+    assert cancelled.status_code == 200
+    assert cancelled.json()["status"] == "cancelled"
+    assert cancelled.json()["detail"] == "Cancelled by user before execution."
+    assert repeated.json() == cancelled.json()
+    assert inspected.json() == cancelled.json()
+
+
+def test_task_cancellation_returns_not_found_or_conflict_when_unavailable(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch) as client:
+        created = client.post("/api/v1/tasks", json={"objective": "Prepare a draft"}).json()
+        with main.connect_db() as connection:
+            connection.execute("UPDATE tasks SET status = 'running' WHERE id = ?", (created["id"],))
+        running = client.post(f"/api/v1/tasks/{created['id']}/cancel")
+        missing = client.post("/api/v1/tasks/TASK-MISSING/cancel")
+
+    assert running.status_code == 409
+    assert running.json()["detail"] == "Only queued tasks can be cancelled."
+    assert missing.status_code == 404
+    assert missing.json()["detail"] == "Task not found."
+
+
 def test_task_created_event_is_sent_to_connected_websocket(tmp_path, monkeypatch):
     with make_client(tmp_path, monkeypatch) as client:
         with client.websocket_connect("/ws") as socket:
@@ -63,6 +91,18 @@ def test_task_created_event_is_sent_to_connected_websocket(tmp_path, monkeypatch
     assert response.status_code == 201
     assert event["type"] == "task.created"
     assert event["task"]["id"] == response.json()["id"]
+
+
+def test_task_cancelled_event_is_sent_to_connected_websocket(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch) as client:
+        created = client.post("/api/v1/tasks", json={"objective": "Create a local preview"}).json()
+        with client.websocket_connect("/ws") as socket:
+            response = client.post(f"/api/v1/tasks/{created['id']}/cancel")
+            event = socket.receive_json()
+
+    assert response.status_code == 200
+    assert event["type"] == "task.updated"
+    assert event["task"]["status"] == "cancelled"
 
 
 def test_cors_allows_local_tauri_origin(tmp_path, monkeypatch):

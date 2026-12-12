@@ -104,6 +104,13 @@ def inspect_task(ctx: typer.Context, task_id: str) -> None:
     console.print(table)
 
 
+@task_app.command("cancel")
+def cancel_task(ctx: typer.Context, task_id: str) -> None:
+    """Cancel a queued task before execution starts."""
+    task = request(ctx, "POST", f"/api/v1/tasks/{task_id}/cancel").json()
+    console.print(f"[yellow]Cancelled[/yellow] {task['id']}: {task['title']}")
+
+
 @task_app.command("add")
 def add_task(ctx: typer.Context, objective: str) -> None:
     """Save an objective to the local task queue."""

@@ -1,10 +1,10 @@
-export type UiTaskStatus = 'Queued' | 'Running' | 'Complete'
+export type UiTaskStatus = 'Queued' | 'Running' | 'Complete' | 'Cancelled'
 
 export type ApiTask = {
   id: string
   title: string
   detail: string
-  status: 'queued' | 'running' | 'complete'
+  status: 'queued' | 'running' | 'complete' | 'cancelled'
   agent: string
   created_at: string
 }
@@ -46,6 +46,10 @@ export function createMarsTask(objective: string) {
   })
 }
 
+export function cancelMarsTask(taskId: string) {
+  return apiFetch<ApiTask>(`/api/v1/tasks/${encodeURIComponent(taskId)}/cancel`, { method: 'POST' })
+}
+
 export type UiTask = Omit<ApiTask, 'status'> & { status: UiTaskStatus; time: string }
 
 export function toUiTask(task: ApiTask): UiTask {
@@ -56,7 +60,13 @@ export function toUiTask(task: ApiTask): UiTask {
     : secondsAgo < 3600
       ? Math.floor(secondsAgo / 60) + ' min ago'
       : createdAt.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
-  const status: UiTaskStatus = task.status === 'complete' ? 'Complete' : task.status === 'running' ? 'Running' : 'Queued'
+  const status: UiTaskStatus = task.status === 'complete'
+    ? 'Complete'
+    : task.status === 'running'
+      ? 'Running'
+      : task.status === 'cancelled'
+        ? 'Cancelled'
+        : 'Queued'
   return { ...task, status, time }
 }
 
