@@ -1,0 +1,12 @@
+[package]
+name = "mars-experience"
+version = "0.1.0"
+description = "M.A.R.S desktop experience"
+authors = ["M.A.R.S"]
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }

@@ -1,0 +1,15 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+src-tauri/target/
+.DS_Store
+.venv/
+data/
+*.sqlite3
+src-tauri/gen/schemas/
+.playwright-cli/
+__pycache__/
+*.py[cod]
+.pytest_cache/

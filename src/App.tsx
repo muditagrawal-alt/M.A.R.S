@@ -1,0 +1,625 @@
+import { useEffect, useRef, useState, type FormEvent } from 'react'
+import {
+  Pulse,
+  ArrowRight,
+  ArrowUpRight,
+  Bell,
+  Brain,
+  CalendarBlank,
+  CaretDown,
+  Check,
+  CheckCircle,
+  ChatCircleText,
+  Clock,
+  Code,
+  Cpu,
+  DotsThree,
+  FileText,
+  FolderOpen,
+  GearSix,
+  Globe,
+  Lightning,
+  MagnifyingGlass,
+  Microphone,
+  PaperPlaneRight,
+  Plus,
+  ShieldCheck,
+  Sparkle,
+  SquaresFour,
+  Waveform,
+  X,
+} from '@phosphor-icons/react'
+import { createMarsTask, getMarsHealth, getMarsTasks, subscribeToMarsEvents, toUiTask } from './api'
+
+type PageKey = 'overview' | 'activity' | 'workspace' | 'integrations' | 'memory' | 'capabilities'
+type TaskStatus = 'Running' | 'Queued' | 'Complete'
+type Task = {
+  id: string
+  title: string
+  detail: string
+  status: TaskStatus
+  agent: string
+  time: string
+  progress?: number
+}
+
+type MemoryEntry = { id: string; text: string }
+
+const navItems = [
+  { id: 'overview' as const, label: 'Overview', icon: SquaresFour },
+  { id: 'activity' as const, label: 'Activity', icon: Pulse },
+  { id: 'workspace' as const, label: 'Workspace', icon: FolderOpen },
+  { id: 'integrations' as const, label: 'Integrations', icon: GearSix },
+  { id: 'memory' as const, label: 'Memory', icon: Brain },
+  { id: 'capabilities' as const, label: 'Capabilities', icon: Lightning },
+]
+
+const initialTasks: Task[] = [
+  {
+    id: 'TASK-024',
+    title: 'Research a cinematic travel montage',
+    detail: 'Gathering editing references and building a first sequence',
+    status: 'Running',
+    agent: 'Research agent',
+    time: '6 min ago',
+    progress: 62,
+  },
+  {
+    id: 'TASK-023',
+    title: 'Review the M.A.R.S product brief',
+    detail: 'Requirements extracted and grouped by plane',
+    status: 'Complete',
+    agent: 'Document agent',
+    time: 'Today, 10:42',
+  },
+  {
+    id: 'TASK-022',
+    title: 'Prepare the desktop experience outline',
+    detail: 'Waiting for the local UI shell to be connected',
+    status: 'Queued',
+    agent: 'Supervisor',
+    time: 'Today, 09:18',
+  },
+]
+
+const integrationNames = ['Google Calendar', 'Gmail', 'Slack', 'GitHub', 'Framer', 'Discord']
+const capabilityNames = [
+  { name: 'Voice input', group: 'Experience', detail: 'Speech recognition is available when supported by the host webview.' },
+  { name: 'Task activity', group: 'Experience', detail: 'The local API stores task requests and streams task-created events. Execution requires the Supervisor service.' },
+  { name: 'Workspace files', group: 'System access', detail: 'Scoped filesystem access will be provided by the native helper.' },
+  { name: 'Research', group: 'Intelligence', detail: 'Search and source verification connect in a later plane.' },
+  { name: 'Application integrations', group: 'Integrations', detail: 'Connectors are not configured in this preview.' },
+]
+
+function App() {
+  const [page, setPage] = useState<PageKey>('overview')
+  const [tasks, setTasks] = useState(initialTasks)
+  const [apiState, setApiState] = useState<'checking' | 'connected' | 'offline'>('checking')
+  const [commandText, setCommandText] = useState('')
+  const [isListening, setIsListening] = useState(false)
+  const [toast, setToast] = useState('')
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [searchTerm, setSearchTerm] = useState('')
+  const [memories, setMemories] = useState<MemoryEntry[]>(() => {
+    try {
+      const saved = localStorage.getItem('mars-experience-memory-v1')
+      return saved ? (JSON.parse(saved) as MemoryEntry[]) : []
+    } catch {
+      return []
+    }
+  })
+  const recognitionRef = useRef<MarsSpeechApi | null>(null)
+
+  const notify = (message: string) => {
+    setToast(message)
+    window.setTimeout(() => setToast(''), 2800)
+  }
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('mars-experience-memory-v1', JSON.stringify(memories))
+    } catch {
+      notify('This webview could not save local preferences.')
+    }
+  }, [memories])
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        setSearchOpen((open) => !open)
+      }
+      if (event.key === 'Escape') setSearchOpen(false)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
+  useEffect(() => () => recognitionRef.current?.stop(), [])
+
+  useEffect(() => {
+    let active = true
+    let socket: WebSocket | null = null
+    let eventsStarted = false
+
+    const refreshTasks = async () => {
+      try {
+        await getMarsHealth()
+        const remoteTasks = await getMarsTasks()
+        if (!active) return
+        setApiState('connected')
+        setTasks(remoteTasks.map(toUiTask))
+        if (!eventsStarted) {
+          socket = subscribeToMarsEvents(() => { void refreshTasks() })
+          eventsStarted = true
+        }
+      } catch {
+        if (active) setApiState('offline')
+      }
+    }
+
+    void refreshTasks()
+    const retryTimer = window.setInterval(() => { void refreshTasks() }, 12000)
+    return () => {
+      active = false
+      window.clearInterval(retryTimer)
+      socket?.close()
+    }
+  }, [])
+
+  const submitCommand = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const title = commandText.trim()
+    if (!title) return
+    if (apiState === 'connected') {
+      try {
+        const savedTask = await createMarsTask(title)
+        setTasks((current) => [toUiTask(savedTask), ...current])
+        setCommandText('')
+        notify('Request saved locally. Execution services are not connected yet.')
+      } catch {
+        setApiState('offline')
+        notify('The local API could not save this request. It has not been queued.')
+        return
+      }
+    } else {
+      const nextTask: Task = {
+        id: 'PREVIEW-' + String(Date.now()).slice(-4),
+        title,
+        detail: 'Added to the local preview queue. No execution service is connected.',
+        status: 'Queued',
+        agent: 'Supervisor',
+        time: 'Just now',
+      }
+      setTasks((current) => [nextTask, ...current])
+      setCommandText('')
+      notify('Request added to the local preview queue.')
+    }
+    setPage('activity')
+  }
+
+  const toggleListening = () => {
+    if (isListening) {
+      recognitionRef.current?.stop()
+      setIsListening(false)
+      return
+    }
+    const speechWindow = window as MarsWindow
+    const SpeechApi = speechWindow.SpeechRecognition ?? speechWindow.webkitSpeechRecognition
+    if (!SpeechApi) {
+      notify('Speech recognition is not available in this webview yet. You can still type a request.')
+      return
+    }
+    const recognition = new SpeechApi()
+    recognition.lang = navigator.language || 'en-US'
+    recognition.interimResults = true
+    recognition.onresult = (event) => {
+      const spoken = event.results[event.results.length - 1]?.[0]?.transcript
+      if (spoken) setCommandText(spoken)
+    }
+    recognition.onerror = () => {
+      setIsListening(false)
+      notify('Microphone input could not start. Check microphone permission and try again.')
+    }
+    recognition.onend = () => setIsListening(false)
+    recognitionRef.current = recognition
+    try {
+      recognition.start()
+      setIsListening(true)
+    } catch {
+      setIsListening(false)
+      notify('The microphone is already active or unavailable.')
+    }
+  }
+
+  const saveMemory = (text: string) => {
+    const cleanText = text.trim()
+    if (!cleanText) return
+    const entry = { id: crypto.randomUUID(), text: cleanText }
+    setMemories((current) => [entry, ...current])
+    notify('Preference saved on this device.')
+  }
+
+  const removeMemory = (id: string) => {
+    setMemories((current) => current.filter((entry) => entry.id !== id))
+    notify('Preference removed from this device.')
+  }
+
+  const pageTitle = navItems.find((item) => item.id === page)?.label ?? 'Overview'
+  const filteredNav = navItems.filter((item) => item.label.toLowerCase().includes(searchTerm.toLowerCase()))
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="brand-lockup">
+          <div className="brand-mark" aria-hidden="true"><span /><span /><i /></div>
+          <div className="brand-copy">
+            <strong>M.A.R.S</strong>
+            <span>PERSONAL INTELLIGENCE</span>
+          </div>
+        </div>
+
+        <div className="sidebar-section-label">CONTROL ROOM</div>
+        <nav className="main-nav" aria-label="Main navigation">
+          {navItems.map((item) => {
+            const Icon = item.icon
+            return (
+              <button
+                className={'nav-item' + (page === item.id ? ' active' : '')}
+                key={item.id}
+                onClick={() => setPage(item.id)}
+                aria-current={page === item.id ? 'page' : undefined}
+              >
+                <Icon size={18} weight={page === item.id ? 'fill' : 'regular'} />
+                <span>{item.label}</span>
+                {item.id === 'activity' && tasks.some((task) => task.status === 'Running') && <span className="nav-count">1</span>}
+              </button>
+            )
+          })}
+        </nav>
+
+        <div className="sidebar-spacer" />
+        <div className="host-card">
+          <div className="host-icon"><Cpu size={17} weight="regular" /></div>
+          <div className="host-copy">
+            <strong>MacBook Air M4</strong>
+            <span><i className="online-dot" /> {apiState === 'connected' ? 'Local API connected' : 'Local preview'}</span>
+          </div>
+          <DotsThree size={20} weight="bold" className="host-more" />
+        </div>
+        <div className="sidebar-footnote">M.A.R.S desktop · 0.1 preview</div>
+      </aside>
+
+      <main className="main-area">
+        <header className="topbar">
+          <div className="breadcrumb"><span>CONTROL ROOM</span><span className="crumb-slash">/</span><strong>{pageTitle}</strong></div>
+          <div className="topbar-actions">
+            <span className={'preview-status' + (apiState === 'connected' ? ' connected' : '')}><i className="status-dot" /> {apiState === 'connected' ? 'API CONNECTED' : apiState === 'checking' ? 'CONNECTING' : 'LOCAL PREVIEW'}</span>
+            <button className="icon-button search-trigger" aria-label="Search pages" onClick={() => setSearchOpen(true)}>
+              <MagnifyingGlass size={18} />
+              <span>Search</span>
+              <kbd>⌘ K</kbd>
+            </button>
+            <button className="icon-button notification-button" aria-label="Open activity" onClick={() => setPage('activity')}>
+              <Bell size={18} />
+            </button>
+            <button className="profile-button" onClick={() => notify('Personal profile settings will be available with the Memory service.')} aria-label="Profile settings">
+              <span className="profile-monogram">M</span>
+              <CaretDown size={13} />
+            </button>
+          </div>
+        </header>
+
+        <div className="page-scroll">
+          {page === 'overview' && (
+            <OverviewScreen
+              tasks={tasks}
+              commandText={commandText}
+              setCommandText={setCommandText}
+              isListening={isListening}
+              toggleListening={toggleListening}
+              submitCommand={submitCommand}
+              onNavigate={setPage}
+              apiState={apiState}
+            />
+          )}
+          {page === 'activity' && <ActivityScreen tasks={tasks} onToast={notify} apiState={apiState} />}
+          {page === 'workspace' && <WorkspaceScreen onNavigate={setPage} />}
+          {page === 'integrations' && <IntegrationsScreen onToast={notify} />}
+          {page === 'memory' && <MemoryScreen memories={memories} onSave={saveMemory} onRemove={removeMemory} />}
+          {page === 'capabilities' && <CapabilitiesScreen onToast={notify} />}
+          <footer className="page-footer"><span>{apiState === 'connected' ? 'Local API connected · task execution services are not connected' : 'Local preview data · no services connected'}</span><span>M.A.R.S Experience Plane</span></footer>
+        </div>
+      </main>
+
+      {searchOpen && (
+        <div className="search-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setSearchOpen(false) }}>
+          <section className="command-menu" role="dialog" aria-modal="true" aria-label="Navigate M.A.R.S">
+            <div className="command-search-row">
+              <MagnifyingGlass size={19} />
+              <input autoFocus value={searchTerm} onChange={(event) => setSearchTerm(event.target.value)} placeholder="Go to a page…" />
+              <button className="escape-key" onClick={() => setSearchOpen(false)}>ESC</button>
+            </div>
+            <div className="command-menu-label">PAGES</div>
+            {filteredNav.length ? filteredNav.map((item) => {
+              const Icon = item.icon
+              return <button className="command-menu-item" key={item.id} onClick={() => { setPage(item.id); setSearchOpen(false); setSearchTerm('') }}><Icon size={18} /><span>{item.label}</span><ArrowRight size={15} /></button>
+            }) : <div className="no-search-results">No matching pages.</div>}
+          </section>
+        </div>
+      )}
+      {toast && <div className="toast" role="status" aria-live="polite"><CheckCircle size={18} weight="fill" />{toast}</div>}
+    </div>
+  )
+}
+
+function PageHeading({ eyebrow, title, description, action }: { eyebrow: string; title: string; description: string; action?: { label: string; onClick: () => void } }) {
+  return (
+    <div className="page-heading">
+      <div>
+        <div className="eyebrow">{eyebrow}</div>
+        <h1>{title}</h1>
+        <p>{description}</p>
+      </div>
+      {action && <button className="quiet-action" onClick={action.onClick}>{action.label}<ArrowRight size={16} /></button>}
+    </div>
+  )
+}
+
+function OverviewScreen({
+  tasks,
+  commandText,
+  setCommandText,
+  isListening,
+  toggleListening,
+  submitCommand,
+  onNavigate,
+  apiState,
+}: {
+  tasks: Task[]
+  commandText: string
+  setCommandText: (value: string) => void
+  isListening: boolean
+  toggleListening: () => void
+  submitCommand: (event: FormEvent<HTMLFormElement>) => void | Promise<void>
+  onNavigate: (page: PageKey) => void
+  apiState: 'checking' | 'connected' | 'offline'
+}) {
+  const runningTask = tasks.find((task) => task.status === 'Running')
+  const completedCount = tasks.filter((task) => task.status === 'Complete').length
+  const dateLabel = new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'long', day: 'numeric' }).format(new Date())
+
+  return (
+    <div className="screen overview-screen">
+      <PageHeading eyebrow={dateLabel.toUpperCase()} title="Your day, in focus." description="A clear view of what M.A.R.S is working on and what needs your attention." action={{ label: 'View activity', onClick: () => onNavigate('activity') }} />
+
+      <section className="command-panel" aria-labelledby="command-title">
+        <div className="command-content">
+          <div className="command-kicker"><span className="command-live-dot" /> READY WHEN YOU ARE</div>
+          <h2 id="command-title">What should we work on?</h2>
+          <p>Ask M.A.R.S to research, plan, or coordinate a task.</p>
+          <form className="request-form" onSubmit={submitCommand}>
+            <input value={commandText} onChange={(event) => setCommandText(event.target.value)} placeholder="Tell M.A.R.S what you need…" aria-label="Describe a task" />
+            <button type="button" className={'voice-button' + (isListening ? ' listening' : '')} onClick={toggleListening} aria-label={isListening ? 'Stop voice input' : 'Start voice input'}>
+              {isListening ? <Waveform size={19} weight="bold" /> : <Microphone size={19} weight="regular" />}
+            </button>
+            <button className="send-button" type="submit" aria-label="Add request to preview queue"><PaperPlaneRight size={18} weight="fill" /></button>
+          </form>
+          <div className="composer-note"><span>Enter to add request</span><span className="note-divider" />Speech input depends on host support</div>
+        </div>
+        <div className="command-art" aria-hidden="true">
+          <div className="orbit orbit-one" /><div className="orbit orbit-two" /><div className="orbit orbit-three" />
+          <div className="orbit-core"><span className="core-mark">M</span></div>
+          <div className="orbit-node node-one" /><div className="orbit-node node-two" /><div className="orbit-node node-three" />
+          <div className="art-caption"><span>01</span> PERSONAL INTELLIGENCE</div>
+        </div>
+      </section>
+
+      <div className="overview-grid">
+        <section className="content-section task-section">
+          <div className="section-heading">
+            <div><div className="section-title-row"><h2>In motion</h2><span className="soft-count">{runningTask ? '01' : '00'}</span></div><p>Tasks currently moving through the system</p></div>
+            <button className="text-link" onClick={() => onNavigate('activity')}>All activity<ArrowRight size={15} /></button>
+          </div>
+          {runningTask ? <TaskCard task={runningTask} /> : <EmptyState title="No active tasks" detail="Send a request above to start a new task." />}
+          <div className="task-summary-row">
+            <div className="summary-item"><span className="summary-number">{tasks.filter((task) => task.status === 'Queued').length.toString().padStart(2, '0')}</span><span>Queued</span></div>
+            <span className="summary-divider" />
+            <div className="summary-item"><span className="summary-number">{completedCount.toString().padStart(2, '0')}</span><span>Completed today</span></div>
+            <span className="summary-divider" />
+            <button className="summary-item approval-summary" onClick={() => onNavigate('activity')}><span className="summary-number">00</span><span>Needs approval</span><ArrowUpRight size={14} /></button>
+          </div>
+        </section>
+
+        <section className="content-section system-section">
+          <div className="section-heading">
+            <div><div className="section-title-row"><h2>System status</h2><span className={'status-label' + (apiState === 'connected' ? ' connected' : '')}><i className="status-dot" />{apiState === 'connected' ? 'API ONLINE' : 'LOCAL'}</span></div><p>Your M.A.R.S host at a glance</p></div>
+            <button className="icon-more" aria-label="System status details" onClick={() => onNavigate('integrations')}><DotsThree size={21} /></button>
+          </div>
+          <div className="system-host-row">
+            <div className="host-avatar"><Cpu size={19} /></div>
+            <div><strong>MacBook Air M4</strong><span>Primary execution host</span></div>
+            <span className="online-label"><i className="online-dot" />Available</span>
+          </div>
+          <div className="system-list">
+            <div className="system-row"><span><Brain size={16} />Model gateway</span><span className="unavailable-state">Not connected</span></div>
+            <div className="system-row"><span><Globe size={16} />Integrations</span><span className="unavailable-state">0 connected</span></div>
+            <div className="system-row"><span><ShieldCheck size={16} />Permission controls</span><span className="available-state">UI preview</span></div>
+          </div>
+          <button className="system-footer-link" onClick={() => onNavigate('integrations')}>Configure your system<ArrowRight size={15} /></button>
+        </section>
+      </div>
+
+      <section className="content-section workspace-preview">
+        <div className="section-heading">
+          <div><div className="section-title-row"><h2>Workspace</h2><span className="soft-count">02</span></div><p>Projects and context close at hand</p></div>
+          <button className="text-link" onClick={() => onNavigate('workspace')}>Open workspace<ArrowRight size={15} /></button>
+        </div>
+        <div className="workspace-strip">
+          <button className="workspace-tile primary-workspace" onClick={() => onNavigate('workspace')}>
+            <span className="tile-overline"><span className="tile-mark"><Sparkle size={14} /></span>ACTIVE PROJECT</span>
+            <strong>M.A.R.S desktop experience</strong>
+            <span className="tile-description">Experience Plane · interface foundation</span>
+            <span className="tile-bottom"><span className="tiny-status-dot" />In progress<ArrowUpRight size={15} /></span>
+          </button>
+          <button className="workspace-tile" onClick={() => onNavigate('workspace')}>
+            <span className="tile-overline"><span className="tile-mark pale"><FileText size={14} /></span>DEMO WORKFLOW</span>
+            <strong>Research to creation</strong>
+            <span className="tile-description">A sample path from source to deliverable</span>
+            <span className="tile-bottom muted"><span>Example workspace</span><ArrowUpRight size={15} /></span>
+          </button>
+          <button className="workspace-add" onClick={() => onNavigate('workspace')}><span><Plus size={18} /></span><strong>Explore workspaces</strong><small>See projects and files</small></button>
+        </div>
+      </section>
+
+      <div className="overview-bottom-grid">
+        <section className="content-section memory-teaser">
+          <div className="teaser-icon"><Brain size={19} /></div>
+          <div className="teaser-copy"><h2>Memory, with you in control.</h2><p>Review the preferences and project context M.A.R.S can use.</p></div>
+          <button className="circle-arrow" onClick={() => onNavigate('memory')} aria-label="Open memory"><ArrowRight size={17} /></button>
+        </section>
+        <section className="principle-note"><span className="principle-line" /><p>Every consequential action waits for your approval.</p><span className="principle-caption">USER CONTROL · ALWAYS</span></section>
+      </div>
+    </div>
+  )
+}
+
+function TaskCard({ task }: { task: Task }) {
+  return (
+    <article className="task-card">
+      <div className="task-card-icon"><Sparkle size={17} /></div>
+      <div className="task-card-main">
+        <div className="task-title-row"><h3>{task.title}</h3><span className={'task-status ' + task.status.toLowerCase()}><i />{task.status}</span></div>
+        <p>{task.detail}</p>
+        <div className="task-meta"><span><span className="agent-marker">M</span>{task.agent}</span><span className="meta-separator" /><span><Clock size={13} />{task.time}</span></div>
+        {task.progress !== undefined && <div className="task-progress"><span style={{ width: task.progress + '%' }} /></div>}
+      </div>
+    </article>
+  )
+}
+
+function ActivityScreen({ tasks, onToast, apiState }: { tasks: Task[]; onToast: (message: string) => void; apiState: 'checking' | 'connected' | 'offline' }) {
+  const [filter, setFilter] = useState<'All' | TaskStatus>('All')
+  const visibleTasks = filter === 'All' ? tasks : tasks.filter((task) => task.status === filter)
+  return (
+    <div className="screen">
+      <PageHeading eyebrow="TASK HISTORY" title="Activity" description="Follow task progress and review decisions as M.A.R.S works." />
+      <div className="activity-toolbar">
+        <div className="filter-tabs" role="tablist" aria-label="Filter activity">
+          {(['All', 'Running', 'Queued', 'Complete'] as const).map((option) => <button role="tab" aria-selected={filter === option} className={filter === option ? 'selected' : ''} key={option} onClick={() => setFilter(option)}>{option}</button>)}
+        </div>
+        <span className="preview-note"><i className="status-dot" />{apiState === 'connected' ? 'Live task data' : 'Sample activity'}</span>
+      </div>
+      <section className="activity-list">
+        {visibleTasks.map((task, index) => <div className="activity-row" key={task.id}>
+          <div className={'activity-marker ' + task.status.toLowerCase()}>{task.status === 'Complete' ? <Check size={14} weight="bold" /> : task.status === 'Running' ? <span /> : <Clock size={14} />}</div>
+          <div className="activity-row-content"><div className="activity-title-line"><h2>{task.title}</h2><span className={'task-status ' + task.status.toLowerCase()}><i />{task.status}</span></div><p>{task.detail}</p><div className="activity-row-meta"><span>{task.id}</span><span>{task.agent}</span><span>{task.time}</span></div>{task.progress !== undefined && <div className="task-progress activity-progress"><span style={{ width: task.progress + '%' }} /></div>}</div>
+          <button className="row-menu" aria-label={'More options for ' + task.title} onClick={() => onToast('Task controls will connect to the backend task service.')}><DotsThree size={20} /></button>
+          {index < visibleTasks.length - 1 && <span className="activity-connector" />}
+        </div>)}
+        {!visibleTasks.length && <EmptyState title="Nothing in this filter" detail="New task activity will appear here." />}
+      </section>
+      <section className="approval-empty content-section"><div className="approval-symbol"><ShieldCheck size={20} /></div><div><h2>No approvals waiting</h2><p>M.A.R.S will ask before it sends, publishes, installs, or makes other consequential changes.</p></div><span className="approval-count">00</span></section>
+    </div>
+  )
+}
+
+function WorkspaceScreen({ onNavigate }: { onNavigate: (page: PageKey) => void }) {
+  return (
+    <div className="screen">
+      <PageHeading eyebrow="PROJECTS & CONTEXT" title="Workspace" description="A place for ongoing projects, research, files, and decisions." action={{ label: 'View capabilities', onClick: () => onNavigate('capabilities') }} />
+      <div className="workspace-summary"><div className="workspace-summary-copy"><span className="summary-eyebrow">YOUR WORKSPACE</span><h2>Everything connected to the work.</h2><p>Project memory and generated files will live alongside task history, so M.A.R.S can pick up where you left off.</p></div><div className="workspace-orbit" aria-hidden="true"><div /><span /></div></div>
+      <div className="project-grid">
+        <article className="project-card project-featured"><div className="project-top"><span className="project-icon"><Sparkle size={18} /></span><span className="project-state"><i className="status-dot" />In progress</span></div><div className="project-content"><span className="project-type">PRODUCT · EXPERIENCE PLANE</span><h2>M.A.R.S desktop experience</h2><p>The first interface for the personal intelligence system.</p></div><div className="project-bottom"><span><FolderOpen size={14} /> 1 brief attached</span><button className="circle-arrow" aria-label="Open project details" onClick={() => onNavigate('activity')}><ArrowRight size={16} /></button></div></article>
+        <article className="project-card"><div className="project-top"><span className="project-icon muted-icon"><FileText size={18} /></span><span className="project-state example-state">EXAMPLE</span></div><div className="project-content"><span className="project-type">CREATIVE · RESEARCH</span><h2>Research to creation</h2><p>Turn source research into a creative brief and deliverable.</p></div><div className="project-bottom"><span><Clock size={14} /> Workflow concept</span><button className="circle-arrow" aria-label="Open example workflow" onClick={() => onNavigate('capabilities')}><ArrowRight size={16} /></button></div></article>
+        <button className="project-card project-new" onClick={() => onNavigate('capabilities')}><span className="new-project-mark"><Plus size={21} /></span><strong>Start with a capability</strong><span>See what M.A.R.S can connect</span></button>
+      </div>
+      <div className="workspace-note"><ShieldCheck size={16} /><span>Workspace files stay local until you connect a service or choose a cloud provider.</span></div>
+    </div>
+  )
+}
+
+function IntegrationsScreen({ onToast }: { onToast: (message: string) => void }) {
+  return (
+    <div className="screen">
+      <PageHeading eyebrow="SYSTEM INTEGRATIONS" title="Connected tools" description="M.A.R.S checks its registered capabilities before planning work. Nothing is connected in this preview." />
+      <div className="integration-intro"><div className="integration-intro-icon"><GearSix size={21} /></div><div><strong>One permissioned connection layer.</strong><p>Official APIs and supported connectors will be registered here with their scopes, health, and risk level.</p></div><span className="integration-zero">00 <small>CONNECTED</small></span></div>
+      <div className="integration-list">
+        {integrationNames.map((name, index) => <article className="integration-row" key={name}>
+          <div className={'integration-brand brand-' + index}>{integrationIcon(index)}</div>
+          <div className="integration-copy"><h2>{name}</h2><p>{integrationDescription(name)}</p></div>
+          <span className="integration-not-connected"><i />Not connected</span>
+          <button className="integration-action" onClick={() => onToast(name + ' setup will be enabled when its backend connector is implemented.')}>Set up<ArrowRight size={15} /></button>
+        </article>)}
+      </div>
+      <div className="integration-security"><ShieldCheck size={18} /><p>Every connector will go through the M.A.R.S policy layer. An integration does not grant the assistant blanket access to an account.</p></div>
+    </div>
+  )
+}
+
+function integrationIcon(index: number) {
+  const Icon = [CalendarBlank, FileText, ChatCircleText, Code, Globe, Pulse][index] ?? GearSix
+  return <Icon size={20} weight="regular" />
+}
+
+function integrationDescription(name: string) {
+  const descriptions: Record<string, string> = {
+    'Google Calendar': 'Events, availability, and approved scheduling',
+    Gmail: 'Search, read, draft, and send with approval',
+    Slack: 'Authorised channels, threads, and approved replies',
+    GitHub: 'Repositories, issues, pull requests, and CI status',
+    Framer: 'Site projects, CMS content, previews, and publishing',
+    Discord: 'Permitted channels, threads, and messages',
+  }
+  return descriptions[name] ?? 'A permission-scoped application connection'
+}
+
+
+function MemoryScreen({ memories, onSave, onRemove }: { memories: MemoryEntry[]; onSave: (text: string) => void; onRemove: (id: string) => void }) {
+  const [draft, setDraft] = useState('')
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    onSave(draft)
+    setDraft('')
+  }
+  return (
+    <div className="screen">
+      <PageHeading eyebrow="PERSONALISATION" title="Memory" description="Review and edit what M.A.R.S remembers. Personal preferences are stored on this device in this preview." />
+      <div className="memory-layout">
+        <section className="memory-main content-section">
+          <div className="section-heading"><div><h2>Personal preferences</h2><p>Context you choose to keep for future work</p></div><span className="memory-count">{String(memories.length).padStart(2, '0')}</span></div>
+          <form className="memory-form" onSubmit={submit}><input value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="For example, keep project updates concise…" aria-label="New personal preference" /><button type="submit" disabled={!draft.trim()}><Plus size={16} />Save preference</button></form>
+          {memories.length ? <div className="memory-list">{memories.map((entry) => <article className="memory-item" key={entry.id}><div className="memory-item-icon"><Brain size={16} /></div><p>{entry.text}</p><button aria-label="Delete preference" onClick={() => onRemove(entry.id)}><X size={16} /></button></article>)}</div> : <EmptyState title="Your profile is yours to shape" detail="Add a preference when you want M.A.R.S to remember how you like to work." />}
+        </section>
+        <aside className="memory-side">
+          <div className="memory-side-heading"><ShieldCheck size={18} /><span>Privacy controls</span></div>
+          <h2>Memory stays editable.</h2>
+          <p>Project memories will be separate from personal preferences. You will be able to correct or remove either at any time.</p>
+          <div className="memory-control-row"><span>Personal profile</span><strong>On this device</strong></div>
+          <div className="memory-control-row"><span>Project memory</span><strong>Not connected</strong></div>
+          <div className="memory-control-row"><span>Cloud sync</span><strong>Off</strong></div>
+        </aside>
+      </div>
+    </div>
+  )
+}
+
+function CapabilitiesScreen({ onToast }: { onToast: (message: string) => void }) {
+  return (
+    <div className="screen">
+      <PageHeading eyebrow="CAPABILITY REGISTRY" title="What M.A.R.S can do" description="Capabilities are discovered from registered tools, permissions, agents, and system resources." action={{ label: 'Review integrations', onClick: () => onToast('Integration setup is planned for a later build phase.') }} />
+      <div className="capability-overview"><div className="capability-overview-mark"><Lightning size={20} /></div><div><strong>Capability discovery comes before execution.</strong><p>M.A.R.S will check what is available, identify gaps, and ask before installing or authorising extensions.</p></div><span className="registry-state">PREVIEW REGISTRY</span></div>
+      <section className="capability-list">
+        {capabilityNames.map((capability, index) => <article className="capability-row" key={capability.name}><div className={'capability-number number-' + index}>{String(index + 1).padStart(2, '0')}</div><div className="capability-copy"><span>{capability.group}</span><h2>{capability.name}</h2><p>{capability.detail}</p></div><span className={'capability-state ' + (index === 0 || index === 1 ? 'partial' : 'unavailable')}><i />{index === 0 ? 'Host dependent' : index === 1 ? 'Preview only' : 'Not available'}</span><button className="capability-more" aria-label={'More about ' + capability.name} onClick={() => onToast(capability.detail)}><ArrowUpRight size={17} /></button></article>)}
+      </section>
+      <div className="capability-principle"><div className="principle-icon"><ShieldCheck size={20} /></div><div><strong>Models can recommend an action. Only policy can authorise one.</strong><p>The capability registry and policy engine remain separate from model reasoning.</p></div></div>
+    </div>
+  )
+}
+
+function EmptyState({ title, detail }: { title: string; detail: string }) {
+  return <div className="empty-state"><span className="empty-state-mark"><span /></span><div><h3>{title}</h3><p>{detail}</p></div></div>
+}
+
+
+export default App

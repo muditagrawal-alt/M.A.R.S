@@ -1,0 +1,170 @@
+from __future__ import annotations
+
+import asyncio
+import os
+import sqlite3
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import uuid4
+
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from dotenv import load_dotenv
+
+PROJECT_ROOT = Path(__file__).resolve().parents[4]
+load_dotenv(PROJECT_ROOT / ".env.local", override=False)
+configured_data_dir = Path(os.getenv("MARS_DATA_DIR", "data")).expanduser()
+DATA_DIR = configured_data_dir if configured_data_dir.is_absolute() else PROJECT_ROOT / configured_data_dir
+DB_PATH = DATA_DIR / "mars-experience.sqlite3"
+
+
+class TaskCreate(BaseModel):
+    objective: str = Field(min_length=1, max_length=4000)
+
+
+class TaskRecord(BaseModel):
+    id: str
+    title: str
+    detail: str
+    status: str
+    agent: str
+    created_at: str
+
+
+class EventHub:
+    def __init__(self) -> None:
+        self.clients: set[WebSocket] = set()
+        self.lock = asyncio.Lock()
+
+    async def connect(self, socket: WebSocket) -> None:
+        await socket.accept()
+        async with self.lock:
+            self.clients.add(socket)
+
+    async def disconnect(self, socket: WebSocket) -> None:
+        async with self.lock:
+            self.clients.discard(socket)
+
+    async def broadcast(self, event: dict[str, object]) -> None:
+        async with self.lock:
+            clients = tuple(self.clients)
+        disconnected: list[WebSocket] = []
+        for client in clients:
+            try:
+                await client.send_json(event)
+            except Exception:
+                disconnected.append(client)
+        if disconnected:
+            async with self.lock:
+                for client in disconnected:
+                    self.clients.discard(client)
+
+
+event_hub = EventHub()
+
+
+def connect_db() -> sqlite3.Connection:
+    connection = sqlite3.connect(DB_PATH, timeout=5)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def initialize_db() -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with connect_db() as connection:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tasks (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                status TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+
+
+def row_to_task(row: sqlite3.Row) -> TaskRecord:
+    return TaskRecord(**dict(row))
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    initialize_db()
+    yield
+
+
+app = FastAPI(
+    title="M.A.R.S Local API",
+    version="0.1.0",
+    description="Loopback API contract for the M.A.R.S Experience Plane.",
+    lifespan=lifespan,
+)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://127.0.0.1:1420",
+        "http://localhost:1420",
+        "tauri://localhost",
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+    ],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type"],
+)
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok", "service": "mars-local-api", "version": app.version}
+
+
+@app.get("/api/v1/tasks", response_model=list[TaskRecord])
+def list_tasks(limit: int = 50) -> list[TaskRecord]:
+    bounded_limit = max(1, min(limit, 100))
+    with connect_db() as connection:
+        rows = connection.execute(
+            "SELECT id, title, detail, status, agent, created_at FROM tasks ORDER BY created_at DESC LIMIT ?",
+            (bounded_limit,),
+        ).fetchall()
+    return [row_to_task(row) for row in rows]
+
+
+@app.post("/api/v1/tasks", response_model=TaskRecord, status_code=201)
+async def create_task(payload: TaskCreate) -> TaskRecord:
+    objective = payload.objective.strip()
+    if not objective:
+        raise HTTPException(status_code=422, detail="Objective must contain text.")
+
+    task = TaskRecord(
+        id="TASK-" + uuid4().hex[:8].upper(),
+        title=objective,
+        detail="Saved locally. The execution engine is not connected in this phase.",
+        status="queued",
+        agent="Supervisor",
+        created_at=datetime.now(UTC).isoformat(),
+    )
+    with connect_db() as connection:
+        connection.execute(
+            "INSERT INTO tasks (id, title, detail, status, agent, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (task.id, task.title, task.detail, task.status, task.agent, task.created_at),
+        )
+    await event_hub.broadcast({"type": "task.created", "task": task.model_dump()})
+    return task
+
+
+@app.websocket("/ws")
+async def websocket_events(socket: WebSocket) -> None:
+    await event_hub.connect(socket)
+    try:
+        while True:
+            await socket.receive_text()
+    except WebSocketDisconnect:
+        pass
+    finally:
+        await event_hub.disconnect(socket)
