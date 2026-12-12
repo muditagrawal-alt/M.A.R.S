@@ -59,34 +59,6 @@ const navItems = [
   { id: 'capabilities' as const, label: 'Capabilities', icon: Lightning },
 ]
 
-const initialTasks: Task[] = [
-  {
-    id: 'TASK-024',
-    title: 'Research a cinematic travel montage',
-    detail: 'Gathering editing references and building a first sequence',
-    status: 'Running',
-    agent: 'Research agent',
-    time: '6 min ago',
-    progress: 62,
-  },
-  {
-    id: 'TASK-023',
-    title: 'Review the M.A.R.S product brief',
-    detail: 'Requirements extracted and grouped by plane',
-    status: 'Complete',
-    agent: 'Document agent',
-    time: 'Today, 10:42',
-  },
-  {
-    id: 'TASK-022',
-    title: 'Prepare the desktop experience outline',
-    detail: 'Waiting for the local UI shell to be connected',
-    status: 'Queued',
-    agent: 'Supervisor',
-    time: 'Today, 09:18',
-  },
-]
-
 const integrationNames = ['Google Calendar', 'Gmail', 'Slack', 'GitHub', 'Framer', 'Discord']
 const capabilityNames = [
   { name: 'Voice input', group: 'Experience', detail: 'Speech recognition is available when supported by the host webview.' },
@@ -98,7 +70,7 @@ const capabilityNames = [
 
 function App() {
   const [page, setPage] = useState<PageKey>('overview')
-  const [tasks, setTasks] = useState(initialTasks)
+  const [tasks, setTasks] = useState<Task[]>([])
   const [apiState, setApiState] = useState<'checking' | 'connected' | 'offline'>('checking')
   const [modelStatus, setModelStatus] = useState<ApiModelStatus | null>(null)
   const [commandText, setCommandText] = useState('')
@@ -447,6 +419,7 @@ function App() {
             locale={speechLocale}
             draftSource={inputSourceRef.current}
             onLocaleChange={setSpeechLocale}
+            onCommandChange={updateTypedCommand}
             onToggleListening={toggleListening}
             onUseRequest={(text, source) => { inputSourceRef.current = source; setCommandText(text); setPage('overview') }}
             onClearHistory={() => setConversations([])}
@@ -622,6 +595,7 @@ function VoiceScreen({
   locale,
   draftSource,
   onLocaleChange,
+  onCommandChange,
   onToggleListening,
   onUseRequest,
   onClearHistory,
@@ -633,6 +607,7 @@ function VoiceScreen({
   locale: string
   draftSource: 'voice' | 'text'
   onLocaleChange: (locale: string) => void
+  onCommandChange: (text: string) => void
   onToggleListening: () => void
   onUseRequest: (text: string, source: 'voice' | 'text') => void
   onClearHistory: () => void
@@ -649,7 +624,7 @@ function VoiceScreen({
 
   return (
     <div className="screen voice-screen">
-      <PageHeading eyebrow="VOICE CENTRE" title="Speak, then review." description="Capture a request with your device's speech recognizer. Nothing is submitted until you review and send it." />
+      <PageHeading eyebrow="VOICE CENTRE" title="Speak, then review." description="Capture or type a request, then review it in the task composer before saving it to the local queue." />
       <div className="voice-centre-grid">
         <section className="voice-control-card content-section">
           <div className="voice-state-line">
@@ -665,11 +640,11 @@ function VoiceScreen({
             {!knownLocales.some(([value]) => value === locale) && <option value={locale}>{locale}</option>}
           </select></label>
           <div className="voice-draft">
-            <span className="voice-draft-label">CURRENT DRAFT</span>
-            <p>{commandText || 'Your transcript will appear here while you speak.'}</p>
+            <label className="voice-draft-label" htmlFor="voice-draft-input">REQUEST DRAFT</label>
+            <textarea id="voice-draft-input" value={commandText} onChange={(event) => onCommandChange(event.target.value)} placeholder="Your transcript appears here. You can also type your request." />
             {commandText && <button onClick={() => onUseRequest(commandText, draftSource)}>Review request<ArrowRight size={14} /></button>}
           </div>
-          <p className="voice-local-note"><ShieldCheck size={15} />This history stays in this webview on this device. Speech availability depends on the operating system and selected language.</p>
+          <p className="voice-local-note"><ShieldCheck size={15} />The draft stays on this device until you review and save it. Saved requests are stored locally; task execution is not connected.</p>
         </section>
         <section className="voice-history content-section">
           <div className="section-heading"><div><h2>Conversation history</h2><p>Submitted requests, newest first</p></div>{entries.length > 0 && <button className="text-link" onClick={onClearHistory}>Clear history</button>}</div>
@@ -708,7 +683,7 @@ function ActivityScreen({ tasks, onToast, onCancelTask, apiState }: { tasks: Tas
         <div className="filter-tabs" role="tablist" aria-label="Filter activity">
           {(['All', 'Running', 'Queued', 'Complete', 'Cancelled'] as const).map((option) => <button role="tab" aria-selected={filter === option} className={filter === option ? 'selected' : ''} key={option} onClick={() => setFilter(option)}>{option}</button>)}
         </div>
-        <span className="preview-note"><i className="status-dot" />{apiState === 'connected' ? 'Live task data' : 'Sample activity'}</span>
+        <span className="preview-note"><i className="status-dot" />{apiState === 'connected' ? 'Live task data' : 'Local preview'}</span>
       </div>
       <section className="activity-list">
         {visibleTasks.map((task, index) => <div className="activity-row" key={task.id}>

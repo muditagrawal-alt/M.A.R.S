@@ -341,7 +341,10 @@ kbd { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 
 .speech-locale-control select { max-width: 190px; height: 31px; border: 1px solid #e2e3db; border-radius: 4px; padding: 0 8px; background: #fcfbf7; color: #565a52; font-size: 9px; }
 .voice-draft { margin-top: 17px; padding: 13px; border: 1px solid #ecece5; border-radius: 5px; background: #fafaf6; }
 .voice-draft-label { color: #9b9d94; font-size: 7px; font-weight: 700; letter-spacing: .1em; }
-.voice-draft p { min-height: 34px; margin: 7px 0 0; color: #62665d; font-size: 10px; line-height: 1.5; overflow-wrap: anywhere; }
+.voice-draft textarea { display: block; width: 100%; min-height: 92px; margin-top: 7px; resize: vertical; border: 1px solid #e6e7df; border-radius: 4px; padding: 9px; background: #fffefa; color: #555950; font: inherit; font-size: 10px; line-height: 1.55; outline: none; }
+.voice-draft textarea:focus { border-color: #b9c3ae; box-shadow: 0 0 0 2px #edf1e9; }
+.voice-draft textarea::placeholder { color: #a2a49a; }
+.voice-draft button:disabled { cursor: not-allowed; opacity: .5; }
 .voice-draft button, .voice-history-actions button:first-child { display: inline-flex; align-items: center; gap: 6px; border: 0; padding: 6px 0 0; background: transparent; color: #64725d; font-size: 9px; font-weight: 600; cursor: pointer; }
 .voice-local-note { display: flex; align-items: flex-start; gap: 7px; margin: 14px 0 0; color: #92958c; font-size: 8px; line-height: 1.5; }
 .voice-local-note svg { flex: 0 0 auto; color: #85937a; }
