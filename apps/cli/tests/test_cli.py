@@ -25,6 +25,30 @@ def test_status_calls_local_health_endpoint(monkeypatch):
     assert calls == [("GET", "http://127.0.0.1:8000/health")]
 
 
+def test_remote_api_token_is_sent_as_bearer_header_without_being_printed(monkeypatch):
+    calls = []
+
+    def fake_request(method, url, **kwargs):
+        calls.append((method, url, kwargs.get("headers")))
+        return response(method, url, {"service": "mars-local-api", "status": "ok"})
+
+    monkeypatch.setattr(main.httpx, "request", fake_request)
+    result = runner.invoke(
+        main.app,
+        ["--api-url", "http://100.64.0.10:8000", "--api-token", "secret-test-token", "status"],
+    )
+
+    assert result.exit_code == 0
+    assert "secret-test-token" not in result.stdout
+    assert calls == [
+        (
+            "GET",
+            "http://100.64.0.10:8000/health",
+            {"Authorization": "Bearer secret-test-token"},
+        )
+    ]
+
+
 def test_doctor_passes_when_api_and_task_history_are_available(monkeypatch):
     calls = []
 
@@ -42,6 +66,28 @@ def test_doctor_passes_when_api_and_task_history_are_available(monkeypatch):
     assert calls == [
         "http://127.0.0.1:8000/health",
         "http://127.0.0.1:8000/api/v1/tasks?limit=1",
+    ]
+
+
+def test_doctor_sends_configured_remote_api_token(monkeypatch):
+    calls = []
+
+    def fake_get(url, **kwargs):
+        calls.append(kwargs.get("headers"))
+        payload = {"status": "ok", "service": "mars-local-api", "version": "0.1.0"} if url.endswith("/health") else []
+        return response("GET", url, payload)
+
+    monkeypatch.setattr(main.httpx, "get", fake_get)
+    result = runner.invoke(
+        main.app,
+        ["--api-token", "secret-test-token", "doctor"],
+    )
+
+    assert result.exit_code == 0
+    assert "secret-test-token" not in result.stdout
+    assert calls == [
+        {"Authorization": "Bearer secret-test-token"},
+        {"Authorization": "Bearer secret-test-token"},
     ]
 
 

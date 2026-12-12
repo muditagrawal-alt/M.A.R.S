@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from hmac import compare_digest
+from ipaddress import ip_address
 import json
 import os
 import sqlite3
@@ -11,8 +13,9 @@ from threading import Lock
 from typing import Any, Literal
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from jsonschema import Draft202012Validator, ValidationError as JsonSchemaValidationError
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
@@ -130,6 +133,27 @@ def row_to_task(row: sqlite3.Row) -> TaskRecord:
     return TaskRecord(**dict(row))
 
 
+def is_loopback_host(host: str | None) -> bool:
+    if not host:
+        return False
+    try:
+        return ip_address(host).is_loopback
+    except ValueError:
+        return host in {"localhost", "testclient"}
+
+
+def remote_request_is_authorized(host: str | None, authorization: str | None) -> bool:
+    if is_loopback_host(host):
+        return True
+    expected_token = os.getenv("MARS_REMOTE_API_TOKEN", "").strip()
+    if not expected_token or not authorization:
+        return False
+    scheme, _, provided_token = authorization.partition(" ")
+    return scheme.lower() == "bearer" and bool(provided_token) and compare_digest(
+        expected_token, provided_token.strip()
+    )
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     initialize_db()
@@ -153,8 +177,22 @@ app.add_middleware(
     ],
     allow_credentials=False,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Content-Type", "Authorization"],
 )
+
+
+@app.middleware("http")
+async def authorize_remote_http(request: Request, call_next):
+    host = request.client.host if request.client else None
+    authorization = request.headers.get("Authorization")
+    if not remote_request_is_authorized(host, authorization):
+        token_configured = bool(os.getenv("MARS_REMOTE_API_TOKEN", "").strip())
+        return JSONResponse(
+            status_code=401 if token_configured else 403,
+            content={"detail": "Authentication required." if token_configured else "Remote API access is disabled."},
+            headers={"WWW-Authenticate": "Bearer"} if token_configured else None,
+        )
+    return await call_next(request)
 
 
 @app.get("/health")
@@ -376,6 +414,10 @@ async def cancel_task(task_id: str) -> TaskRecord:
 
 @app.websocket("/ws")
 async def websocket_events(socket: WebSocket) -> None:
+    host = socket.client.host if socket.client else None
+    if not remote_request_is_authorized(host, socket.headers.get("Authorization")):
+        await socket.close(code=4401, reason="Authentication required.")
+        return
     await event_hub.connect(socket)
     try:
         while True:

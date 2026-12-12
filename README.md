@@ -1,6 +1,6 @@
 # M.A.R.S Experience Plane
 
-A Tauri 2 + React + TypeScript desktop shell for the M.A.R.S personal intelligence system. This first slice focuses on the desktop control centre: Overview, Activity, Workspace, Integrations, Memory, Capabilities, and a voice-aware command composer.
+A Tauri 2 + React + TypeScript desktop shell and an Expo React Native mobile client for the M.A.R.S personal intelligence system. The desktop control centre includes Overview, Voice, Activity, Workspace, Integrations, Memory, and Capabilities.
 
 ## Run the local Experience Plane
 
@@ -22,9 +22,9 @@ Start the desktop web preview in another terminal:
 npm run dev
 ```
 
-The API binds to `127.0.0.1` and stores preview tasks in `data/mars-experience.sqlite3`. It only saves tasks; the Supervisor and execution services are not connected yet. Keep it on loopback; remote access and authentication belong to a later secured phase.
+The API binds to `127.0.0.1` by default and stores preview tasks in `data/mars-experience.sqlite3`. It only saves tasks; the Supervisor and execution services are not connected yet. For private mobile access, set `MARS_REMOTE_API_HOST` to the Mac's Tailscale IPv4 address in `100.64.0.0/10` and set a long random `MARS_REMOTE_API_TOKEN`. The dev launcher then listens on both loopback and that single Tailscale address; non-loopback HTTP and WebSocket requests require the bearer token. Traffic to the Tailscale address is carried inside Tailscale's encrypted network. The launcher rejects non-Tailscale remote addresses and will not bind to every network interface.
 
-To use the command-line interface, run `npm run cli -- status`, `npm run cli -- doctor`, `npm run cli -- models status`, `npm run cli -- task list`, `npm run cli -- task inspect <task-id>`, `npm run cli -- task add "Review this project"`, or `npm run cli -- task cancel <task-id>`.
+To use the command-line interface, run `npm run cli -- status`, `npm run cli -- doctor`, `npm run cli -- models status`, `npm run cli -- task list`, `npm run cli -- task inspect <task-id>`, `npm run cli -- task add "Review this project"`, or `npm run cli -- task cancel <task-id>`. For the private remote API, set `MARS_API_BASE_URL` to its Tailscale URL and `MARS_API_TOKEN` to the same bearer token configured on the host. Keep the token in your shell environment or a local secret manager.
 
 ## Run the native desktop app
 
@@ -34,6 +34,21 @@ npm run tauri:dev
 
 The native app requires the Rust toolchain and the platform build prerequisites for Tauri 2. On macOS, Xcode Command Line Tools are also required. Stop a separately running Vite preview before starting Tauri dev, because Tauri starts its own Vite server on port 1420. Build a macOS app and DMG with `npm run tauri:build`.
 
+## Run the mobile client
+
+Install the mobile dependencies with `npm --prefix apps/mobile install`, then start Expo with `npm run mobile:start`. Use the Expo Go app or a development build to open the project on iOS or Android. The client stores the host URL and remote token with Expo SecureStore, lists tasks, submits requests, and cancels queued tasks.
+
+For private remote access, install Tailscale on the Mac and phone and sign both into the same tailnet. Find the Mac's Tailscale IPv4 address, then add it to `.env.local`:
+
+```env
+MARS_REMOTE_API_HOST=100.x.x.x
+MARS_REMOTE_API_TOKEN=your-random-token
+```
+
+Generate a token locally with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. Keep the API's normal local listener on `127.0.0.1`; the dev launcher adds a second listener on the configured Tailscale address and requires the token on non-loopback requests. Enter `http://100.x.x.x:8000` and the same token in the mobile app. The host must be in Tailscale's `100.64.0.0/10` range. The remote listener is disabled until both values are set.
+
+The mobile client currently supports task review, request submission, and queued cancellation. Approval notifications, file and image submission, remote Mac controls, and running-task cancellation need later Plane One and execution-service work.
+
 ## API configuration
 
 Copy `.env.example` to `.env.local` or `.env` to configure the local API, data directory, or Model Gateway. The API reads `.env.local` first, then uses `.env` for values that are not already set. To enable Gemini, set `GEMINI_API_KEY` in either file and keep it backend-only. Groq can be added as an optional fallback with `GROQ_API_KEY` and `MARS_GROQ_MODEL`; fallback remains disabled until `MARS_ENABLE_PROVIDER_FALLBACK=true`. `VITE_` values are bundled into the client; never put model-provider secrets or private access tokens in them. The default model is `gemini-3.8-flash`; requests are capped by `MARS_MAX_OUTPUT_TOKENS` and the daily token allowance in `MARS_DAILY_TOKEN_LIMIT`.
@@ -42,4 +57,4 @@ The Model Gateway sends stateless Gemini Interactions requests and records token
 
 ## Current scope
 
-The desktop screens, local task API, WebSocket task events, and CLI are implemented as the first Experience Plane slice. The API supports task creation, listing, inspection, and cancellation while a task is queued; the CLI exposes the same local task flow and can check local service health. The backend Model Gateway supports stateless Gemini requests, structured outputs, local usage accounting, and an explicitly enabled Groq fallback; inference stays inactive until a provider is configured. The web preview uses host speech support when available; the macOS app routes voice input through Apple's on-device Speech framework after microphone and speech permissions are granted. Native voice recognition currently requires macOS 13 or later. Task planning and execution, application integrations, cross-device memory, and approval enforcement remain future slices. The UI labels preview data and unavailable connections rather than presenting them as live.
+The desktop shell, Voice Centre, local task API, authenticated Tailscale listener, Expo mobile task client, and CLI are implemented as the first Experience Plane slices. The API supports task creation, listing, inspection, and queued cancellation. Voice history and personal preferences are stored locally on each device. The backend Model Gateway supports stateless Gemini requests, structured outputs, local usage accounting, and an explicitly enabled Groq fallback; live provider connectivity is still awaiting a successful external response. The web preview uses host speech support when available; the macOS app routes voice input through Apple's on-device Speech framework after microphone and speech permissions are granted. Native voice recognition currently requires macOS 13 or later. Continuous voice responses, approval notifications, mobile file submission, third-party integrations, task execution, and cross-device memory remain incomplete.

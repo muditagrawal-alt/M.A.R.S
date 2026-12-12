@@ -10,6 +10,7 @@ import pytest
 
 from mars_api import main
 from mars_api import models as model_adapters
+from mars_api import dev as api_dev
 from mars_api.models import (
     GeminiProvider,
     GroqProvider,
@@ -31,10 +32,10 @@ def test_local_environment_loading_supports_env_and_preserves_local_precedence(t
     assert os.environ[variable] == "from-local"
 
 
-def make_client(tmp_path, monkeypatch):
+def make_client(tmp_path, monkeypatch, client_address=("testclient", 50000)):
     monkeypatch.setattr(main, "DATA_DIR", tmp_path)
     monkeypatch.setattr(main, "DB_PATH", tmp_path / "mars-test.sqlite3")
-    return TestClient(main.app)
+    return TestClient(main.app, client=client_address)
 
 
 def test_health_reports_local_service(tmp_path, monkeypatch):
@@ -47,6 +48,40 @@ def test_health_reports_local_service(tmp_path, monkeypatch):
         "service": "mars-local-api",
         "version": "0.1.0",
     }
+
+
+def test_remote_http_api_requires_a_bearer_token_and_keeps_loopback_access(tmp_path, monkeypatch):
+    monkeypatch.delenv("MARS_REMOTE_API_TOKEN", raising=False)
+    with make_client(tmp_path, monkeypatch, ("100.64.0.20", 50000)) as remote_client:
+        disabled = remote_client.get("/health")
+    assert disabled.status_code == 403
+    assert disabled.json()["detail"] == "Remote API access is disabled."
+
+    monkeypatch.setenv("MARS_REMOTE_API_TOKEN", "test-remote-token")
+    with make_client(tmp_path, monkeypatch, ("100.64.0.20", 50000)) as remote_client:
+        missing = remote_client.get("/health")
+        invalid = remote_client.get("/health", headers={"Authorization": "Bearer wrong-token"})
+        authorized = remote_client.get("/health", headers={"Authorization": "Bearer test-remote-token"})
+    with make_client(tmp_path, monkeypatch) as loopback_client:
+        local = loopback_client.get("/health")
+
+    assert missing.status_code == 401
+    assert invalid.status_code == 401
+    assert authorized.status_code == 200
+    assert local.status_code == 200
+    assert "test-remote-token" not in authorized.text
+
+
+def test_dev_launcher_rejects_non_tailscale_remote_binds_and_missing_tokens(monkeypatch):
+    monkeypatch.setenv("MARS_REMOTE_API_HOST", "192.168.1.10")
+    monkeypatch.setenv("MARS_REMOTE_API_TOKEN", "test-token")
+    with pytest.raises(ValueError, match="Tailscale IPv4"):
+        api_dev.main()
+
+    monkeypatch.setenv("MARS_REMOTE_API_HOST", "100.100.1.2")
+    monkeypatch.delenv("MARS_REMOTE_API_TOKEN", raising=False)
+    with pytest.raises(ValueError, match="MARS_REMOTE_API_TOKEN"):
+        api_dev.main()
 
 
 def test_model_status_reports_unconfigured_without_exposing_secret(tmp_path, monkeypatch):

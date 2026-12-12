@@ -19,15 +19,23 @@ console = Console()
 def configure(
     ctx: typer.Context,
     api_url: Annotated[str, typer.Option(envvar="MARS_API_BASE_URL", help="Local M.A.R.S API base URL.")] = "http://127.0.0.1:8000",
+    api_token: Annotated[str | None, typer.Option(envvar="MARS_API_TOKEN", help="Bearer token for a private remote API.", show_default=False)] = None,
 ) -> None:
     ctx.ensure_object(dict)
     ctx.obj["api_url"] = api_url.rstrip("/")
+    ctx.obj["api_token"] = api_token
+
+
+def auth_headers(ctx: typer.Context) -> dict[str, str]:
+    token = ctx.obj.get("api_token")
+    return {"Authorization": f"Bearer {token}"} if token else {}
 
 
 def request(ctx: typer.Context, method: str, path: str, **kwargs: Any) -> httpx.Response:
     url = ctx.obj["api_url"] + path
+    headers = {**auth_headers(ctx), **kwargs.pop("headers", {})}
     try:
-        response = httpx.request(method, url, timeout=5, **kwargs)
+        response = httpx.request(method, url, timeout=5, headers=headers, **kwargs)
         response.raise_for_status()
         return response
     except httpx.HTTPError as exc:
@@ -54,7 +62,7 @@ def doctor(ctx: typer.Context) -> None:
 
     for label, path in (("Local API", "/health"), ("Task history", "/api/v1/tasks?limit=1")):
         try:
-            response = httpx.get(api_url + path, timeout=5)
+            response = httpx.get(api_url + path, timeout=5, headers=auth_headers(ctx))
             response.raise_for_status()
             payload = response.json()
             if label == "Local API":

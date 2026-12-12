@@ -10,6 +10,7 @@ data/
 *.sqlite3
 src-tauri/gen/schemas/
 .playwright-cli/
+.expo/
 __pycache__/
 *.py[cod]
 .pytest_cache/
