@@ -57,6 +57,19 @@ def list_tasks(ctx: typer.Context) -> None:
     console.print(table)
 
 
+@task_app.command("inspect")
+def inspect_task(ctx: typer.Context, task_id: str) -> None:
+    """Show the stored details for one task."""
+    task = request(ctx, "GET", f"/api/v1/tasks/{task_id}").json()
+    table = Table(title=f"M.A.R.S task {task['id']}", show_header=False)
+    table.add_row("Objective", task["title"])
+    table.add_row("Status", task["status"])
+    table.add_row("Assigned to", task["agent"])
+    table.add_row("Created", task["created_at"])
+    table.add_row("Detail", task["detail"])
+    console.print(table)
+
+
 @task_app.command("add")
 def add_task(ctx: typer.Context, objective: str) -> None:
     """Save an objective to the local task queue."""

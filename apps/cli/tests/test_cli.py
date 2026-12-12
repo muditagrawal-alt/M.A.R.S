@@ -51,3 +51,30 @@ def test_task_list_displays_empty_state(monkeypatch):
 
     assert result.exit_code == 0
     assert "No local tasks yet." in result.stdout
+
+
+def test_task_inspect_fetches_and_displays_task_details(monkeypatch):
+    calls = []
+
+    def fake_request(method, url, **kwargs):
+        calls.append((method, url))
+        return response(
+            method,
+            url,
+            {
+                "id": "TASK-1234ABCD",
+                "title": "Review this project",
+                "status": "queued",
+                "agent": "Supervisor",
+                "created_at": "2026-12-12T10:00:00+00:00",
+                "detail": "Saved locally.",
+            },
+        )
+
+    monkeypatch.setattr(main.httpx, "request", fake_request)
+    result = runner.invoke(main.app, ["task", "inspect", "TASK-1234ABCD"])
+
+    assert result.exit_code == 0
+    assert "Review this project" in result.stdout
+    assert "Saved locally." in result.stdout
+    assert calls == [("GET", "http://127.0.0.1:8000/api/v1/tasks/TASK-1234ABCD")]

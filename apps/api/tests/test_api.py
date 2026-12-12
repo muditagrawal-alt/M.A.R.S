@@ -42,6 +42,18 @@ def test_task_rejects_blank_objective(tmp_path, monkeypatch):
     assert response.json()["detail"] == "Objective must contain text."
 
 
+def test_task_can_be_inspected_and_unknown_ids_return_not_found(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch) as client:
+        created = client.post("/api/v1/tasks", json={"objective": "Review this project"})
+        inspected = client.get(f"/api/v1/tasks/{created.json()['id']}")
+        missing = client.get("/api/v1/tasks/TASK-MISSING")
+
+    assert inspected.status_code == 200
+    assert inspected.json() == created.json()
+    assert missing.status_code == 404
+    assert missing.json()["detail"] == "Task not found."
+
+
 def test_task_created_event_is_sent_to_connected_websocket(tmp_path, monkeypatch):
     with make_client(tmp_path, monkeypatch) as client:
         with client.websocket_connect("/ws") as socket:

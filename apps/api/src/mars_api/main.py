@@ -135,6 +135,18 @@ def list_tasks(limit: int = 50) -> list[TaskRecord]:
     return [row_to_task(row) for row in rows]
 
 
+@app.get("/api/v1/tasks/{task_id}", response_model=TaskRecord)
+def get_task(task_id: str) -> TaskRecord:
+    with connect_db() as connection:
+        row = connection.execute(
+            "SELECT id, title, detail, status, agent, created_at FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    return row_to_task(row)
+
+
 @app.post("/api/v1/tasks", response_model=TaskRecord, status_code=201)
 async def create_task(payload: TaskCreate) -> TaskRecord:
     objective = payload.objective.strip()
