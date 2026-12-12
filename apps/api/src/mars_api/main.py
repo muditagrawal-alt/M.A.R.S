@@ -13,9 +13,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Lock
 from typing import Any, Literal
+from urllib.request import Request as UrlRequest, urlopen
 from uuid import uuid4
 
-from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from jsonschema import Draft202012Validator, ValidationError as JsonSchemaValidationError
@@ -77,6 +78,14 @@ class ApprovalRequestCreate(BaseModel):
     detail: str = Field(default="", max_length=2000)
     source: str = Field(default="M.A.R.S", min_length=1, max_length=120)
     task_id: str | None = Field(default=None, max_length=80)
+
+
+class PushSubscriptionCreate(BaseModel):
+    expo_push_token: str = Field(
+        min_length=20,
+        max_length=230,
+        pattern=r"^(?:Exponent|Expo)PushToken\[[A-Za-z0-9_-]{8,200}\]$",
+    )
 
 
 class ProjectRecord(BaseModel):
@@ -166,6 +175,7 @@ MAX_ATTACHMENTS_PER_TASK = 5
 MAX_PROJECT_FILES = 50
 MAX_PROJECT_MEMORIES = 200
 MAX_PENDING_APPROVAL_REQUESTS = 500
+MAX_PUSH_SUBSCRIPTIONS = 20
 ALLOWED_ATTACHMENT_TYPES = {
     ".csv": {"text/csv", "application/csv", "text/plain", "application/octet-stream"},
     ".docx": {"application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/octet-stream"},
@@ -294,6 +304,15 @@ def initialize_db() -> None:
                 source TEXT NOT NULL,
                 task_id TEXT,
                 status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS push_subscriptions (
+                expo_push_token TEXT PRIMARY KEY,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             )
@@ -547,8 +566,73 @@ def list_approval_requests(limit: int = 100) -> list[ApprovalRequestRecord]:
     return [row_to_approval_request(row) for row in rows]
 
 
+def send_approval_push_notifications(expo_push_tokens: list[str]) -> None:
+    if not expo_push_tokens:
+        return
+    messages = [
+        {
+            "to": token,
+            "title": "M.A.R.S approval waiting",
+            "body": "Open M.A.R.S to review a request.",
+            "sound": "default",
+            "data": {"type": "approval.pending"},
+        }
+        for token in expo_push_tokens[:100]
+    ]
+    request = UrlRequest(
+        "https://exp.host/--/api/v2/push/send",
+        data=json.dumps(messages).encode("utf-8"),
+        headers={"Accept": "application/json", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=5) as response:
+            result = json.loads(response.read())
+    except Exception:
+        # Push failures must not prevent an approval from being saved.
+        return
+    tickets = result.get("data", []) if isinstance(result, dict) else []
+    stale_tokens: list[str] = []
+    for index, ticket in enumerate(tickets):
+        details = ticket.get("details") if isinstance(ticket, dict) else None
+        if index < len(messages) and isinstance(details, dict) and details.get("error") == "DeviceNotRegistered":
+            stale_tokens.append(expo_push_tokens[index])
+    if stale_tokens:
+        with connect_db() as connection:
+            connection.executemany(
+                "DELETE FROM push_subscriptions WHERE expo_push_token = ?",
+                [(token,) for token in stale_tokens],
+            )
+
+
+@app.post("/api/v1/push-subscriptions", status_code=201)
+def create_push_subscription(payload: PushSubscriptionCreate) -> dict[str, bool]:
+    now = datetime.now(UTC).isoformat()
+    with connect_db() as connection:
+        existing = connection.execute(
+            "SELECT expo_push_token FROM push_subscriptions WHERE expo_push_token = ?",
+            (payload.expo_push_token,),
+        ).fetchone()
+        if existing is None:
+            count = connection.execute("SELECT COUNT(*) AS count FROM push_subscriptions").fetchone()["count"]
+            if count >= MAX_PUSH_SUBSCRIPTIONS:
+                raise HTTPException(status_code=409, detail="The push subscription limit has been reached.")
+        connection.execute(
+            "INSERT INTO push_subscriptions (expo_push_token, created_at, updated_at) VALUES (?, ?, ?) ON CONFLICT(expo_push_token) DO UPDATE SET updated_at = excluded.updated_at",
+            (payload.expo_push_token, now, now),
+        )
+    return {"enabled": True}
+
+
+@app.delete("/api/v1/push-subscriptions", status_code=204)
+def delete_push_subscription(payload: PushSubscriptionCreate) -> Response:
+    with connect_db() as connection:
+        connection.execute("DELETE FROM push_subscriptions WHERE expo_push_token = ?", (payload.expo_push_token,))
+    return Response(status_code=204)
+
+
 @app.post("/api/v1/approval-requests", response_model=ApprovalRequestRecord, status_code=201)
-async def create_approval_request(payload: ApprovalRequestCreate) -> ApprovalRequestRecord:
+async def create_approval_request(payload: ApprovalRequestCreate, background_tasks: BackgroundTasks) -> ApprovalRequestRecord:
     title = payload.title.strip()
     source = payload.source.strip()
     if not title:
@@ -576,8 +660,14 @@ async def create_approval_request(payload: ApprovalRequestCreate) -> ApprovalReq
             "SELECT id, title, detail, source, task_id, status, created_at, updated_at FROM approval_requests WHERE id = ?",
             (approval_id,),
         ).fetchone()
+        push_tokens = [
+            subscription["expo_push_token"]
+            for subscription in connection.execute("SELECT expo_push_token FROM push_subscriptions").fetchall()
+        ]
     assert row is not None
     record = row_to_approval_request(row)
+    if push_tokens:
+        background_tasks.add_task(send_approval_push_notifications, push_tokens)
     await event_hub.broadcast({"type": "approval.created", "approval": record.model_dump()})
     return record
 

@@ -11,6 +11,7 @@ import {
   TextInput,
   View,
 } from 'react-native'
+import Constants from 'expo-constants'
 import { StatusBar } from 'expo-status-bar'
 import * as Notifications from 'expo-notifications'
 import * as FileSystem from 'expo-file-system/legacy'
@@ -66,6 +67,8 @@ const DOCUMENT_TYPES = [
 const URL_KEY = 'mars.remote.api-url'
 const TOKEN_KEY = 'mars.remote.api-token'
 const LOCAL_APPROVAL_ALERTS_KEY = 'mars.local-approval-alerts'
+const REMOTE_APPROVAL_PUSH_TOKEN_KEY = 'mars.remote-approval-push-token'
+const EAS_PROJECT_ID = Constants.easConfig?.projectId ?? Constants.expoConfig?.extra?.eas?.projectId ?? null
 function isTailscaleIpv4(host: string) {
   const octets = host.split('.').map(Number)
   return octets.length === 4
@@ -190,6 +193,9 @@ export default function App() {
   const [localAlertsEnabled, setLocalAlertsEnabled] = useState(false)
   const [localAlertsWorking, setLocalAlertsWorking] = useState(false)
   const [localAlertsMessage, setLocalAlertsMessage] = useState('')
+  const [remotePushToken, setRemotePushToken] = useState('')
+  const [remotePushWorking, setRemotePushWorking] = useState(false)
+  const [remotePushMessage, setRemotePushMessage] = useState('')
   const [selectedProjectId, setSelectedProjectId] = useState('')
   const [projectMemories, setProjectMemories] = useState<ProjectMemory[]>([])
   const [projectFiles, setProjectFiles] = useState<ProjectFile[]>([])
@@ -248,10 +254,11 @@ export default function App() {
     let active = true
     void (async () => {
       try {
-        const [savedUrl, savedToken, savedAlertPreference] = await Promise.all([
+        const [savedUrl, savedToken, savedAlertPreference, savedPushToken] = await Promise.all([
           SecureStore.getItemAsync(URL_KEY),
           SecureStore.getItemAsync(TOKEN_KEY),
           SecureStore.getItemAsync(LOCAL_APPROVAL_ALERTS_KEY),
+          SecureStore.getItemAsync(REMOTE_APPROVAL_PUSH_TOKEN_KEY),
         ])
         let alertsGranted = true
         if (savedAlertPreference === 'enabled' && Platform.OS !== 'web') {
@@ -262,6 +269,7 @@ export default function App() {
           setUrlDraft(savedUrl ?? '')
           setToken(savedToken ?? '')
           setLocalAlertsEnabled(savedAlertPreference === 'enabled' && alertsGranted)
+          setRemotePushToken(savedPushToken ?? '')
           if (savedAlertPreference === 'enabled' && !alertsGranted) {
             setLocalAlertsMessage('Device notification permission is off. Re-enable it in device Settings.')
             await SecureStore.deleteItemAsync(LOCAL_APPROVAL_ALERTS_KEY)
@@ -292,7 +300,7 @@ export default function App() {
         const previouslySeenApprovalIds = seenApprovalIdsRef.current
         const newApprovalArrived = approvalBaselineReadyRef.current
           && remoteApprovals.some((approval) => approval.status === 'pending' && !previouslySeenApprovalIds.has(approval.id))
-        if (newApprovalArrived && localAlertsEnabled) {
+        if (newApprovalArrived && localAlertsEnabled && !remotePushToken) {
           void Notifications.scheduleNotificationAsync({
             content: {
               title: 'M.A.R.S approval waiting',
@@ -344,7 +352,7 @@ export default function App() {
     } finally {
       setRefreshing(false)
     }
-  }, [baseUrl, token, selectedProjectId, localAlertsEnabled])
+  }, [baseUrl, token, selectedProjectId, localAlertsEnabled, remotePushToken])
 
   useEffect(() => {
     if (!loaded || !baseUrl || !token) {
@@ -362,6 +370,15 @@ export default function App() {
       const nextToken = tokenDraft.trim() || token
       if (!nextToken) throw new Error('Enter the remote access token from the MARS host.')
       const hostChanged = Boolean(baseUrl && cleanUrl !== baseUrl)
+      if (hostChanged && remotePushToken && baseUrl && token) {
+        await apiRequest<void>(baseUrl, token, '/api/v1/push-subscriptions', {
+          method: 'DELETE',
+          body: JSON.stringify({ expo_push_token: remotePushToken }),
+        })
+        await SecureStore.deleteItemAsync(REMOTE_APPROVAL_PUSH_TOKEN_KEY)
+        setRemotePushToken('')
+        setRemotePushMessage('Remote alerts were removed from the previous MARS host.')
+      }
       await Promise.all([
         SecureStore.setItemAsync(URL_KEY, cleanUrl),
         SecureStore.setItemAsync(TOKEN_KEY, nextToken),
@@ -403,8 +420,20 @@ export default function App() {
         text: 'Remove',
         style: 'destructive',
         onPress: () => {
-          void Promise.all([SecureStore.deleteItemAsync(URL_KEY), SecureStore.deleteItemAsync(TOKEN_KEY)])
-            .then(() => {
+          void (async () => {
+            try {
+              if (remotePushToken && baseUrl && token) {
+                await apiRequest<void>(baseUrl, token, '/api/v1/push-subscriptions', {
+                  method: 'DELETE',
+                  body: JSON.stringify({ expo_push_token: remotePushToken }),
+                })
+              }
+              await Promise.all([
+                SecureStore.deleteItemAsync(URL_KEY),
+                SecureStore.deleteItemAsync(TOKEN_KEY),
+                SecureStore.deleteItemAsync(LOCAL_APPROVAL_ALERTS_KEY),
+                SecureStore.deleteItemAsync(REMOTE_APPROVAL_PUSH_TOKEN_KEY),
+              ])
               setBaseUrl('')
               setUrlDraft('')
               setToken('')
@@ -414,6 +443,10 @@ export default function App() {
               setProjects([])
               setApprovalRequests([])
               setApprovalMessage('')
+              setLocalAlertsEnabled(false)
+              setLocalAlertsMessage('')
+              setRemotePushToken('')
+              setRemotePushMessage('')
               seenApprovalIdsRef.current = new Set()
               approvalBaselineReadyRef.current = false
               setSelectedProjectId('')
@@ -432,8 +465,10 @@ export default function App() {
               setAttachmentTaskId(null)
               setConnectionState('setup')
               setMessage('Saved connection removed from this device.')
-            })
-            .catch(() => setMessage('Secure connection details could not be removed.'))
+            } catch (error) {
+              setMessage(error instanceof Error ? error.message : 'The remote alert subscription or secure connection could not be removed.')
+            }
+          })()
         },
       },
     ])
@@ -812,6 +847,85 @@ export default function App() {
     }
   }
 
+  const enableRemoteApprovalPush = async () => {
+    if (Platform.OS === 'web') {
+      setRemotePushMessage('Remote approval alerts are available in the iOS or Android app.')
+      return
+    }
+    if (!EAS_PROJECT_ID) {
+      setRemotePushMessage('Remote push needs an EAS project ID and configured Apple/Google push credentials.')
+      return
+    }
+    if (!baseUrl || !token || connectionState !== 'connected') {
+      setRemotePushMessage('Connect to your MARS host before enabling remote alerts.')
+      return
+    }
+    setRemotePushWorking(true)
+    setRemotePushMessage('')
+    let registeredToken = ''
+    try {
+      if (Platform.OS === 'android') {
+        await Notifications.setNotificationChannelAsync('default', {
+          name: 'M.A.R.S approvals',
+          importance: Notifications.AndroidImportance.DEFAULT,
+          vibrationPattern: [0, 180, 120, 180],
+          lightColor: '#b5c7a7',
+        })
+      }
+      const currentPermission = await Notifications.getPermissionsAsync()
+      const permission = currentPermission.granted
+        ? currentPermission
+        : await Notifications.requestPermissionsAsync()
+      if (!permission.granted) {
+        setRemotePushMessage('Notification permission was not granted. You can change it in device Settings.')
+        return
+      }
+      registeredToken = (await Notifications.getExpoPushTokenAsync({ projectId: EAS_PROJECT_ID })).data
+      await apiRequest<{ enabled: boolean }>(baseUrl, token, '/api/v1/push-subscriptions', {
+        method: 'POST',
+        body: JSON.stringify({ expo_push_token: registeredToken }),
+      })
+      try {
+        await SecureStore.setItemAsync(REMOTE_APPROVAL_PUSH_TOKEN_KEY, registeredToken)
+        await SecureStore.deleteItemAsync(LOCAL_APPROVAL_ALERTS_KEY)
+      } catch (storageError) {
+        await apiRequest<void>(baseUrl, token, '/api/v1/push-subscriptions', {
+          method: 'DELETE',
+          body: JSON.stringify({ expo_push_token: registeredToken }),
+        }).catch(() => undefined)
+        await SecureStore.deleteItemAsync(REMOTE_APPROVAL_PUSH_TOKEN_KEY).catch(() => undefined)
+        throw storageError
+      }
+      setRemotePushToken(registeredToken)
+      setLocalAlertsEnabled(false)
+      setLocalAlertsMessage('')
+      setRemotePushMessage('Remote alerts enabled. Expo receives your push token and a generic notice; request titles and details stay on your MARS host.')
+    } catch (error) {
+      setRemotePushMessage(error instanceof Error ? error.message : 'Remote approval alerts could not be enabled.')
+    } finally {
+      setRemotePushWorking(false)
+    }
+  }
+
+  const disableRemoteApprovalPush = async () => {
+    if (!remotePushToken || !baseUrl || !token || remotePushWorking) return
+    setRemotePushWorking(true)
+    setRemotePushMessage('')
+    try {
+      await apiRequest<void>(baseUrl, token, '/api/v1/push-subscriptions', {
+        method: 'DELETE',
+        body: JSON.stringify({ expo_push_token: remotePushToken }),
+      })
+      await SecureStore.deleteItemAsync(REMOTE_APPROVAL_PUSH_TOKEN_KEY)
+      setRemotePushToken('')
+      setRemotePushMessage('Remote approval alerts are disabled on this MARS host.')
+    } catch (error) {
+      setRemotePushMessage(error instanceof Error ? error.message : 'The remote alert subscription could not be removed.')
+    } finally {
+      setRemotePushWorking(false)
+    }
+  }
+
   const startSpeechCapture = async () => {
     setVoiceStatus('')
     if (Platform.OS === 'web') {
@@ -1075,10 +1189,20 @@ export default function App() {
             {approvalMessage ? <Text accessibilityLiveRegion="polite" style={styles.approvalStatus}>{approvalMessage}</Text> : null}
             <View style={styles.localAlertsRow}>
               <View style={styles.localAlertsCopy}>
-                <Text style={styles.localAlertsTitle}>On-device alerts</Text>
-                <Text style={styles.localAlertsDescription}>{Platform.OS === 'web' ? 'Available in the iOS or Android app.' : localAlertsEnabled ? 'Checks for new requests while this app is open.' : 'Get a device alert when a new request appears while the app is checking.'}</Text>
+                <Text style={styles.localAlertsTitle}>Remote push alerts</Text>
+                <Text style={styles.localAlertsDescription}>{remotePushToken ? 'Enabled for this device. Expo receives the token and generic alert; titles and details stay on your host.' : EAS_PROJECT_ID ? 'Expo will receive your device token and a generic alert. Request titles and details stay on your MARS host.' : 'Add an EAS project ID and configure Apple/Google push credentials to enable remote alerts.'}</Text>
               </View>
-              <Pressable accessibilityRole="button" disabled={localAlertsWorking || (Platform.OS === 'web' || (!connected && !localAlertsEnabled))} onPress={() => void (localAlertsEnabled ? disableLocalApprovalAlerts() : enableLocalApprovalAlerts())} style={[styles.localAlertsButton, (!connected && !localAlertsEnabled || Platform.OS === 'web' || localAlertsWorking) && styles.disabledButton]}>
+              <Pressable accessibilityRole="button" disabled={remotePushWorking || Platform.OS === 'web' || (!connected && !remotePushToken) || (!EAS_PROJECT_ID && !remotePushToken)} onPress={() => void (remotePushToken ? disableRemoteApprovalPush() : enableRemoteApprovalPush())} style={[styles.localAlertsButton, ((!connected && !remotePushToken) || (!EAS_PROJECT_ID && !remotePushToken) || Platform.OS === 'web' || remotePushWorking) && styles.disabledButton]}>
+                <Text style={styles.localAlertsButtonText}>{remotePushWorking ? 'Saving…' : remotePushToken ? 'Disable' : 'Enable'}</Text>
+              </Pressable>
+            </View>
+            {remotePushMessage ? <Text accessibilityLiveRegion="polite" style={styles.approvalStatus}>{remotePushMessage}</Text> : null}
+            <View style={styles.localAlertsRow}>
+              <View style={styles.localAlertsCopy}>
+                <Text style={styles.localAlertsTitle}>On-device alerts</Text>
+                <Text style={styles.localAlertsDescription}>{remotePushToken ? 'Remote push is enabled for this device.' : Platform.OS === 'web' ? 'Available in the iOS or Android app.' : localAlertsEnabled ? 'Checks for new requests while this app is open.' : 'Get a device alert when a new request appears while the app is checking.'}</Text>
+              </View>
+              <Pressable accessibilityRole="button" disabled={localAlertsWorking || Boolean(remotePushToken) || (Platform.OS === 'web' || (!connected && !localAlertsEnabled))} onPress={() => void (localAlertsEnabled ? disableLocalApprovalAlerts() : enableLocalApprovalAlerts())} style={[styles.localAlertsButton, (!connected && !localAlertsEnabled || Platform.OS === 'web' || localAlertsWorking || Boolean(remotePushToken)) && styles.disabledButton]}>
                 <Text style={styles.localAlertsButtonText}>{localAlertsWorking ? 'Saving…' : localAlertsEnabled ? 'Disable' : 'Enable'}</Text>
               </Pressable>
             </View>

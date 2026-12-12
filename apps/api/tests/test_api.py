@@ -322,6 +322,64 @@ def test_approval_requests_validate_title_and_task_reference(tmp_path, monkeypat
     assert missing_task.status_code == 404
 
 
+def test_expo_push_subscription_is_idempotent_and_can_be_removed(tmp_path, monkeypatch):
+    expo_token = "ExponentPushToken[DeviceToken-1234567890]"
+    with make_client(tmp_path, monkeypatch) as client:
+        created = client.post("/api/v1/push-subscriptions", json={"expo_push_token": expo_token})
+        refreshed = client.post("/api/v1/push-subscriptions", json={"expo_push_token": expo_token})
+        removed = client.request("DELETE", "/api/v1/push-subscriptions", json={"expo_push_token": expo_token})
+        removed_again = client.request("DELETE", "/api/v1/push-subscriptions", json={"expo_push_token": expo_token})
+        invalid = client.post("/api/v1/push-subscriptions", json={"expo_push_token": "not-a-push-token"})
+
+    assert created.status_code == 201
+    assert created.json() == {"enabled": True}
+    assert expo_token not in created.text
+    assert refreshed.status_code == 201
+    assert removed.status_code == 204
+    assert removed_again.status_code == 204
+    assert invalid.status_code == 422
+
+
+def test_approval_push_contains_generic_notice_without_request_details(tmp_path, monkeypatch):
+    expo_token = "ExponentPushToken[DeviceToken-1234567890]"
+    sent_messages = []
+
+    class FakePushResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self):
+            return json.dumps({"data": [{"status": "ok", "id": "test-ticket"}]}).encode()
+
+    def fake_urlopen(request, timeout):
+        assert request.full_url == "https://exp.host/--/api/v2/push/send"
+        assert timeout == 5
+        sent_messages.extend(json.loads(request.data))
+        return FakePushResponse()
+
+    monkeypatch.setattr(main, "urlopen", fake_urlopen)
+    with make_client(tmp_path, monkeypatch) as client:
+        subscribed = client.post("/api/v1/push-subscriptions", json={"expo_push_token": expo_token})
+        created = client.post(
+            "/api/v1/approval-requests",
+            json={"title": "Confidential approval title", "detail": "Confidential request details."},
+        )
+
+    assert subscribed.status_code == 201
+    assert created.status_code == 201
+    assert sent_messages == [{
+        "to": expo_token,
+        "title": "M.A.R.S approval waiting",
+        "body": "Open M.A.R.S to review a request.",
+        "sound": "default",
+        "data": {"type": "approval.pending"},
+    }]
+    assert "Confidential" not in json.dumps(sent_messages)
+
+
 def test_project_name_must_contain_text(tmp_path, monkeypatch):
     with make_client(tmp_path, monkeypatch) as client:
         blank = client.post("/api/v1/projects", json={"name": "   "})
