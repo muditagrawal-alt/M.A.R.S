@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from hmac import compare_digest
 from ipaddress import ip_address
 import json
 import os
+import re
 import sqlite3
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -13,7 +15,7 @@ from threading import Lock
 from typing import Any, Literal
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from jsonschema import Draft202012Validator, ValidationError as JsonSchemaValidationError
@@ -61,6 +63,16 @@ class ProjectRecord(BaseModel):
     created_at: str
 
 
+class TaskAttachmentRecord(BaseModel):
+    id: str
+    task_id: str
+    filename: str
+    media_type: str
+    size_bytes: int
+    sha256: str
+    created_at: str
+
+
 class TaskRecord(BaseModel):
     id: str
     title: str
@@ -87,6 +99,24 @@ class TaskLogEntry(BaseModel):
 class TaskLogStatus(BaseModel):
     message: str
     items: list[TaskLogEntry]
+
+
+MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024
+MAX_ATTACHMENTS_PER_TASK = 5
+ALLOWED_ATTACHMENT_TYPES = {
+    ".csv": {"text/csv", "application/csv", "text/plain", "application/octet-stream"},
+    ".docx": {"application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/octet-stream"},
+    ".json": {"application/json", "text/json", "text/plain", "application/octet-stream"},
+    ".heic": {"image/heic", "image/heif", "application/octet-stream"},
+    ".heif": {"image/heic", "image/heif", "application/octet-stream"},
+    ".jpeg": {"image/jpeg", "application/octet-stream"},
+    ".jpg": {"image/jpeg", "application/octet-stream"},
+    ".md": {"text/markdown", "text/plain", "application/octet-stream"},
+    ".pdf": {"application/pdf", "application/octet-stream"},
+    ".png": {"image/png", "application/octet-stream"},
+    ".txt": {"text/plain", "application/octet-stream"},
+    ".webp": {"image/webp", "application/octet-stream"},
+}
 
 
 model_gateway = ModelGateway.from_env()
@@ -170,6 +200,20 @@ def initialize_db() -> None:
             )
             """
         )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS task_attachments (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                sha256 TEXT NOT NULL,
+                storage_key TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
         connection.execute("UPDATE tasks SET agent = 'Not assigned' WHERE agent = 'Supervisor'")
 
 
@@ -179,6 +223,29 @@ def row_to_task(row: sqlite3.Row) -> TaskRecord:
 
 def row_to_project(row: sqlite3.Row) -> ProjectRecord:
     return ProjectRecord(**dict(row))
+
+
+def row_to_attachment(row: sqlite3.Row) -> TaskAttachmentRecord:
+    return TaskAttachmentRecord(**dict(row))
+
+
+def safe_attachment_filename(value: str | None) -> str:
+    basename = (value or "attachment").replace("\\", "/").rsplit("/", 1)[-1]
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", basename).strip("._")[:120]
+    return cleaned or "attachment"
+
+
+def attachment_signature_is_valid(extension: str, content: bytes) -> bool:
+    signatures = {
+        ".pdf": lambda data: data.startswith(b"%PDF-"),
+        ".png": lambda data: data.startswith(b"\x89PNG\r\n\x1a\n"),
+        ".jpg": lambda data: data.startswith(b"\xff\xd8\xff"),
+        ".jpeg": lambda data: data.startswith(b"\xff\xd8\xff"),
+        ".webp": lambda data: len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WEBP",
+        ".docx": lambda data: data.startswith(b"PK\x03\x04"),
+    }
+    validate = signatures.get(extension)
+    return validate(content) if validate else True
 
 
 def is_loopback_host(host: str | None) -> bool:
@@ -530,6 +597,91 @@ def get_task(task_id: str) -> TaskRecord:
     if row is None:
         raise HTTPException(status_code=404, detail="Task not found.")
     return row_to_task(row)
+
+
+@app.get("/api/v1/tasks/{task_id}/attachments", response_model=list[TaskAttachmentRecord])
+def list_task_attachments(task_id: str) -> list[TaskAttachmentRecord]:
+    with connect_db() as connection:
+        task = connection.execute("SELECT id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if task is None:
+            raise HTTPException(status_code=404, detail="Task not found.")
+        rows = connection.execute(
+            "SELECT id, task_id, filename, media_type, size_bytes, sha256, created_at FROM task_attachments WHERE task_id = ? ORDER BY created_at ASC",
+            (task_id,),
+        ).fetchall()
+    return [row_to_attachment(row) for row in rows]
+
+
+@app.post("/api/v1/tasks/{task_id}/attachments", response_model=TaskAttachmentRecord, status_code=201)
+async def upload_task_attachment(task_id: str, file: UploadFile = File(...)) -> TaskAttachmentRecord:
+    with connect_db() as connection:
+        task = connection.execute("SELECT id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if task is None:
+            raise HTTPException(status_code=404, detail="Task not found.")
+        count = connection.execute(
+            "SELECT COUNT(*) AS count FROM task_attachments WHERE task_id = ?", (task_id,)
+        ).fetchone()["count"]
+    if count >= MAX_ATTACHMENTS_PER_TASK:
+        raise HTTPException(status_code=409, detail="A request can have at most five attachments.")
+
+    filename = safe_attachment_filename(file.filename)
+    extension = Path(filename).suffix.lower()
+    media_type = (file.content_type or "application/octet-stream").split(";", 1)[0].strip().lower()
+    if extension not in ALLOWED_ATTACHMENT_TYPES or media_type not in ALLOWED_ATTACHMENT_TYPES[extension]:
+        raise HTTPException(status_code=415, detail="Use a PDF, DOCX, TXT, Markdown, CSV, JSON, PNG, JPEG, HEIC, HEIF, or WebP file.")
+
+    content = await file.read(MAX_ATTACHMENT_BYTES + 1)
+    if not content:
+        raise HTTPException(status_code=422, detail="The selected file is empty.")
+    if len(content) > MAX_ATTACHMENT_BYTES:
+        raise HTTPException(status_code=413, detail="Attachments must be 15 MB or smaller.")
+    if not attachment_signature_is_valid(extension, content):
+        raise HTTPException(status_code=415, detail="The file content does not match its extension.")
+
+    attachment_id = "ATT-" + uuid4().hex[:12].upper()
+    created_at = datetime.now(UTC).isoformat()
+    storage_key = f"attachments/{attachment_id}{extension}"
+    data_root = DATA_DIR.resolve()
+    attachment_directory = (DATA_DIR / "attachments")
+    attachment_directory.mkdir(parents=True, exist_ok=True)
+    resolved_directory = attachment_directory.resolve()
+    try:
+        resolved_directory.relative_to(data_root)
+    except ValueError as exc:
+        raise HTTPException(status_code=500, detail="Attachment storage must remain inside the configured data directory.") from exc
+    stored_path = resolved_directory / f"{attachment_id}{extension}"
+    stored_path.write_bytes(content)
+
+    try:
+        with connect_db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            task = connection.execute("SELECT id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            count = connection.execute(
+                "SELECT COUNT(*) AS count FROM task_attachments WHERE task_id = ?", (task_id,)
+            ).fetchone()["count"]
+            if task is None:
+                raise HTTPException(status_code=404, detail="Task not found.")
+            if count >= MAX_ATTACHMENTS_PER_TASK:
+                raise HTTPException(status_code=409, detail="A request can have at most five attachments.")
+            connection.execute(
+                "INSERT INTO task_attachments (id, task_id, filename, media_type, size_bytes, sha256, storage_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (attachment_id, task_id, filename, media_type, len(content), hashlib.sha256(content).hexdigest(), storage_key, created_at),
+            )
+    except Exception:
+        stored_path.unlink(missing_ok=True)
+        raise
+
+    record = TaskAttachmentRecord(
+        id=attachment_id,
+        task_id=task_id,
+        filename=filename,
+        media_type=media_type,
+        size_bytes=len(content),
+        sha256=hashlib.sha256(content).hexdigest(),
+        created_at=created_at,
+    )
+    await event_hub.broadcast({"type": "task.attachments.updated", "task_id": task_id})
+    return record
 
 
 @app.post("/api/v1/tasks", response_model=TaskRecord, status_code=201)

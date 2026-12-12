@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from io import BytesIO
@@ -138,6 +139,57 @@ def test_project_name_must_contain_text(tmp_path, monkeypatch):
 
     assert blank.status_code == 422
     assert blank.json()["detail"] == "Project name must contain text."
+
+
+def test_task_attachments_are_type_checked_stored_and_listed_locally(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch) as client:
+        task = client.post("/api/v1/tasks", json={"objective": "Review this document"}).json()
+        uploaded = client.post(
+            f"/api/v1/tasks/{task['id']}/attachments",
+            files={"file": ("../../notes.txt", b"Private project notes", "text/plain")},
+        )
+        listed = client.get(f"/api/v1/tasks/{task['id']}/attachments")
+        rejected = client.post(
+            f"/api/v1/tasks/{task['id']}/attachments",
+            files={"file": ("program.exe", b"not allowed", "application/octet-stream")},
+        )
+
+    assert uploaded.status_code == 201
+    record = uploaded.json()
+    assert record["filename"] == "notes.txt"
+    assert record["task_id"] == task["id"]
+    assert record["size_bytes"] == len(b"Private project notes")
+    assert record["sha256"] == hashlib.sha256(b"Private project notes").hexdigest()
+    stored_files = list((tmp_path / "attachments").glob("*"))
+    assert len(stored_files) == 1
+    assert stored_files[0].read_bytes() == b"Private project notes"
+    assert listed.status_code == 200
+    assert [item["id"] for item in listed.json()] == [record["id"]]
+    assert rejected.status_code == 415
+
+
+def test_task_attachment_enforces_size_and_count_limits(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch) as client:
+        task = client.post("/api/v1/tasks", json={"objective": "Review attachments"}).json()
+        oversized = client.post(
+            f"/api/v1/tasks/{task['id']}/attachments",
+            files={"file": ("large.txt", b"x" * (main.MAX_ATTACHMENT_BYTES + 1), "text/plain")},
+        )
+        uploads = [
+            client.post(
+                f"/api/v1/tasks/{task['id']}/attachments",
+                files={"file": (f"note-{index}.txt", f"note {index}".encode(), "text/plain")},
+            )
+            for index in range(main.MAX_ATTACHMENTS_PER_TASK)
+        ]
+        sixth = client.post(
+            f"/api/v1/tasks/{task['id']}/attachments",
+            files={"file": ("extra.txt", b"extra", "text/plain")},
+        )
+
+    assert oversized.status_code == 413
+    assert all(response.status_code == 201 for response in uploads)
+    assert sixth.status_code == 409
 
 
 def test_remote_http_api_requires_a_bearer_token_and_keeps_loopback_access(tmp_path, monkeypatch):

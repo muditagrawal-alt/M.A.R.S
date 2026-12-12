@@ -13,6 +13,8 @@ import {
 } from 'react-native'
 import { StatusBar } from 'expo-status-bar'
 import * as SecureStore from 'expo-secure-store'
+import * as DocumentPicker from 'expo-document-picker'
+import * as ImagePicker from 'expo-image-picker'
 
 type Task = {
   id: string
@@ -22,6 +24,21 @@ type Task = {
   agent: string
   created_at: string
 }
+
+type PendingAttachment = { uri: string; name: string; mimeType: string; size?: number }
+type SavedAttachment = { id: string; task_id: string; filename: string; media_type: string; size_bytes: number; sha256: string; created_at: string }
+
+const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024
+const MAX_ATTACHMENTS = 5
+const ACCEPTED_EXTENSIONS = new Set(['.csv', '.docx', '.heic', '.heif', '.jpeg', '.jpg', '.json', '.md', '.pdf', '.png', '.txt', '.webp'])
+const DOCUMENT_TYPES = [
+  'application/pdf',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'text/plain',
+  'text/markdown',
+  'text/csv',
+  'application/json',
+]
 
 const URL_KEY = 'mars.remote.api-url'
 const TOKEN_KEY = 'mars.remote.api-token'
@@ -75,6 +92,32 @@ async function apiRequest<T>(baseUrl: string, token: string, path: string, init?
   return response.json() as Promise<T>
 }
 
+async function uploadTaskAttachment(baseUrl: string, token: string, taskId: string, file: PendingAttachment): Promise<SavedAttachment> {
+  const form = new FormData()
+  form.append('file', { uri: file.uri, name: file.name, type: file.mimeType } as unknown as Blob)
+  const response = await fetch(`${baseUrl}/api/v1/tasks/${encodeURIComponent(taskId)}/attachments`, {
+    method: 'POST',
+    headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
+    body: form,
+  })
+  if (!response.ok) {
+    let detail = `The MARS API returned ${response.status}.`
+    try {
+      const payload = await response.json() as { detail?: string }
+      if (payload.detail) detail = payload.detail
+    } catch {
+      // Keep the status-based message if the host returned a non-JSON error.
+    }
+    throw new Error(detail)
+  }
+  return response.json() as Promise<SavedAttachment>
+}
+
+function extensionOf(filename: string) {
+  const dot = filename.lastIndexOf('.')
+  return dot >= 0 ? filename.slice(dot).toLowerCase() : ''
+}
+
 function readableTime(value: string) {
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return 'Time unavailable'
@@ -89,6 +132,8 @@ export default function App() {
   const [tokenDraft, setTokenDraft] = useState('')
   const [tasks, setTasks] = useState<Task[]>([])
   const [objective, setObjective] = useState('')
+  const [attachments, setAttachments] = useState<PendingAttachment[]>([])
+  const [attachmentTaskId, setAttachmentTaskId] = useState<string | null>(null)
   const [connectionState, setConnectionState] = useState<'setup' | 'checking' | 'connected' | 'offline'>('setup')
   const [busy, setBusy] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
@@ -150,6 +195,7 @@ export default function App() {
       const cleanUrl = validateApiUrl(urlDraft)
       const nextToken = tokenDraft.trim() || token
       if (!nextToken) throw new Error('Enter the remote access token from the MARS host.')
+      const hostChanged = Boolean(baseUrl && cleanUrl !== baseUrl)
       await Promise.all([
         SecureStore.setItemAsync(URL_KEY, cleanUrl),
         SecureStore.setItemAsync(TOKEN_KEY, nextToken),
@@ -158,7 +204,13 @@ export default function App() {
       setUrlDraft(cleanUrl)
       setToken(nextToken)
       setTokenDraft('')
-      setMessage('Connection details saved securely on this device.')
+      if (hostChanged && (attachmentTaskId || attachments.length)) {
+        setAttachments([])
+        setAttachmentTaskId(null)
+        setMessage('Connection changed. Pending attachments for the previous host were cleared.')
+      } else {
+        setMessage('Connection details saved securely on this device.')
+      }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Connection details could not be saved.')
     }
@@ -178,6 +230,8 @@ export default function App() {
               setToken('')
               setTokenDraft('')
               setTasks([])
+              setAttachments([])
+              setAttachmentTaskId(null)
               setConnectionState('setup')
               setMessage('Saved connection removed from this device.')
             })
@@ -187,9 +241,82 @@ export default function App() {
     ])
   }
 
+  const addAttachment = (file: PendingAttachment) => {
+    if (attachments.length >= MAX_ATTACHMENTS) {
+      setMessage(`A request can include at most ${MAX_ATTACHMENTS} attachments.`)
+      return
+    }
+    if (!ACCEPTED_EXTENSIONS.has(extensionOf(file.name))) {
+      setMessage('Use a PDF, DOCX, TXT, Markdown, CSV, JSON, PNG, JPEG, HEIC, HEIF, or WebP file.')
+      return
+    }
+    if (file.size !== undefined && file.size > MAX_ATTACHMENT_BYTES) {
+      setMessage('Attachments must be 15 MB or smaller.')
+      return
+    }
+    setAttachments((current) => [...current, file])
+    setMessage('Attachment selected. It will be stored on the MARS host when you save the request.')
+  }
+
+  const pickImage = async () => {
+    try {
+      const result = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], allowsEditing: false, quality: 0.9 })
+      if (result.canceled || !result.assets[0]) return
+      const asset = result.assets[0]
+      const mimeType = asset.mimeType || 'image/jpeg'
+      const defaultExtension = mimeType === 'image/png' ? 'png' : mimeType === 'image/webp' ? 'webp' : mimeType === 'image/heic' ? 'heic' : 'jpg'
+      const fallbackName = `image-${Date.now()}.${defaultExtension}`
+      const name = asset.fileName && extensionOf(asset.fileName) ? asset.fileName : fallbackName
+      addAttachment({ uri: asset.uri, name, mimeType, size: asset.fileSize })
+    } catch {
+      setMessage('The photo library could not open on this device.')
+    }
+  }
+
+  const pickDocument = async () => {
+    try {
+      const result = await DocumentPicker.getDocumentAsync({ type: DOCUMENT_TYPES, copyToCacheDirectory: true, multiple: false })
+      if (result.canceled || !result.assets[0]) return
+      const asset = result.assets[0]
+      addAttachment({
+        uri: asset.uri,
+        name: asset.name,
+        mimeType: asset.mimeType || 'application/octet-stream',
+        size: asset.size,
+      })
+    } catch {
+      setMessage('The document picker could not open on this device.')
+    }
+  }
+
+  const uploadAttachmentsForTask = async (taskId: string, files: PendingAttachment[]) => {
+    for (let index = 0; index < files.length; index += 1) {
+      try {
+        await uploadTaskAttachment(baseUrl, token, taskId, files[index])
+      } catch (error) {
+        setAttachments(files.slice(index))
+        setAttachmentTaskId(taskId)
+        setMessage(`Request ${taskId} is saved. ${files[index].name} was not uploaded: ${error instanceof Error ? error.message : 'Upload failed.'} Retry to continue.`)
+        return
+      }
+    }
+    setAttachments([])
+    setAttachmentTaskId(null)
+    setMessage(files.length
+      ? `Request ${taskId} and ${files.length} attachment${files.length === 1 ? '' : 's'} saved on the MARS host. Files are not sent to a model automatically.`
+      : `Request ${taskId} saved on the MARS host. Execution is not enabled in this phase.`)
+  }
+
+  const retryAttachmentUploads = async () => {
+    if (!attachmentTaskId || !attachments.length || !baseUrl || !token) return
+    setBusy(true)
+    await uploadAttachmentsForTask(attachmentTaskId, attachments)
+    setBusy(false)
+  }
+
   const createTask = async () => {
     const cleanObjective = objective.trim()
-    if (!cleanObjective || !baseUrl || !token) return
+    if (!cleanObjective || !baseUrl || !token || attachmentTaskId) return
     setBusy(true)
     setMessage('')
     try {
@@ -199,7 +326,12 @@ export default function App() {
       })
       setTasks((current) => [created, ...current.filter((task) => task.id !== created.id)])
       setObjective('')
-      setMessage('Request saved on the MARS host. Execution is not enabled in this phase.')
+      if (attachments.length) {
+        setAttachmentTaskId(created.id)
+        await uploadAttachmentsForTask(created.id, attachments)
+      } else {
+        setMessage(`Request ${created.id} saved on the MARS host. Execution is not enabled in this phase.`)
+      }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'The request could not be saved.')
     } finally {
@@ -276,8 +408,8 @@ export default function App() {
               value={tokenDraft}
             />
             <View style={styles.connectionActions}>
-              <Pressable accessibilityRole="button" onPress={() => void saveConnection()} style={styles.primaryButton}><Text style={styles.primaryButtonText}>Save connection</Text></Pressable>
-              {token ? <Pressable accessibilityRole="button" onPress={forgetConnection} style={styles.secondaryButton}><Text style={styles.secondaryButtonText}>Forget</Text></Pressable> : null}
+              <Pressable accessibilityRole="button" disabled={busy} onPress={() => void saveConnection()} style={[styles.primaryButton, busy && styles.disabledButton]}><Text style={styles.primaryButtonText}>Save connection</Text></Pressable>
+              {token ? <Pressable accessibilityRole="button" disabled={busy} onPress={forgetConnection} style={[styles.secondaryButton, busy && styles.disabledButton]}><Text style={styles.secondaryButtonText}>Forget</Text></Pressable> : null}
             </View>
           </View>
 
@@ -297,7 +429,17 @@ export default function App() {
               style={[styles.input, styles.objectiveInput]}
               value={objective}
             />
-            <Pressable accessibilityRole="button" disabled={!objective.trim() || !token || busy} onPress={() => void createTask()} style={[styles.primaryButton, styles.submitButton, (!objective.trim() || !token || busy) && styles.disabledButton]}>
+            <View style={styles.attachmentActions}>
+              <Pressable accessibilityRole="button" disabled={!token || busy || Boolean(attachmentTaskId) || attachments.length >= MAX_ATTACHMENTS} onPress={() => void pickImage()} style={styles.attachmentButton}><Text style={styles.attachmentButtonText}>Add image</Text></Pressable>
+              <Pressable accessibilityRole="button" disabled={!token || busy || Boolean(attachmentTaskId) || attachments.length >= MAX_ATTACHMENTS} onPress={() => void pickDocument()} style={styles.attachmentButton}><Text style={styles.attachmentButtonText}>Attach file</Text></Pressable>
+            </View>
+            <Text style={styles.attachmentHint}>Up to 5 files, 15 MB each. Stored on your MARS host and not sent to a model automatically.</Text>
+            {attachments.map((file, index) => <View key={`${file.uri}-${index}`} style={styles.attachmentRow}>
+              <View style={styles.attachmentCopy}><Text numberOfLines={1} style={styles.attachmentName}>{file.name}</Text><Text style={styles.attachmentSize}>{file.size ? `${(file.size / (1024 * 1024)).toFixed(1)} MB` : 'Size checked by host'}</Text></View>
+              {!attachmentTaskId ? <Pressable accessibilityRole="button" disabled={busy} onPress={() => setAttachments((current) => current.filter((_, itemIndex) => itemIndex !== index))}><Text style={styles.removeAttachmentText}>Remove</Text></Pressable> : null}
+            </View>)}
+            {attachmentTaskId ? <Pressable accessibilityRole="button" disabled={busy} onPress={() => void retryAttachmentUploads()} style={[styles.primaryButton, styles.submitButton, busy && styles.disabledButton]}><Text style={styles.primaryButtonText}>{busy ? 'Uploading…' : `Retry uploads to ${attachmentTaskId}`}</Text></Pressable> : null}
+            <Pressable accessibilityRole="button" disabled={!objective.trim() || !token || busy || Boolean(attachmentTaskId)} onPress={() => void createTask()} style={[styles.primaryButton, styles.submitButton, (!objective.trim() || !token || busy || attachmentTaskId) && styles.disabledButton]}>
               <Text style={styles.primaryButtonText}>{busy ? 'Working…' : 'Save request'}</Text>
             </Pressable>
           </View>
@@ -347,6 +489,15 @@ const styles = StyleSheet.create({
   fieldLabel: { color: '#aeb5a8', fontSize: 9, fontWeight: '600', marginBottom: 7 },
   input: { minHeight: 42, borderWidth: 1, borderColor: '#4a5148', borderRadius: 7, paddingHorizontal: 11, marginBottom: 13, backgroundColor: '#222822', color: '#f1f1e9', fontSize: 11 },
   objectiveInput: { minHeight: 72, paddingTop: 11, textAlignVertical: 'top' },
+  attachmentActions: { flexDirection: 'row', gap: 9, marginBottom: 7 },
+  attachmentButton: { minHeight: 32, justifyContent: 'center', borderWidth: 1, borderColor: '#4b5548', borderRadius: 6, paddingHorizontal: 10 },
+  attachmentButtonText: { color: '#c7d0be', fontSize: 9, fontWeight: '600' },
+  attachmentHint: { color: '#858d81', fontSize: 8, lineHeight: 13, marginBottom: 8 },
+  attachmentRow: { flexDirection: 'row', alignItems: 'center', gap: 8, borderTopWidth: 1, borderTopColor: '#3b423a', paddingVertical: 8 },
+  attachmentCopy: { flex: 1 },
+  attachmentName: { color: '#d7ddcf', fontSize: 9 },
+  attachmentSize: { color: '#858d81', fontSize: 8, marginTop: 3 },
+  removeAttachmentText: { color: '#d5a187', fontSize: 8, padding: 5 },
   connectionActions: { flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 2 },
   primaryButton: { minHeight: 38, alignItems: 'center', justifyContent: 'center', borderRadius: 6, paddingHorizontal: 14, backgroundColor: '#b5c7a7' },
   primaryButtonText: { color: '#283127', fontSize: 10, fontWeight: '700' },

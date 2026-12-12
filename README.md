@@ -36,7 +36,7 @@ The native app requires the Rust toolchain and the platform build prerequisites 
 
 ## Run the mobile client
 
-Install the mobile dependencies with `npm --prefix apps/mobile install`, then start Expo with `npm run mobile:start`. Use the Expo Go app or a development build to open the project on iOS or Android. The client stores the host URL and remote token with Expo SecureStore, lists tasks, submits requests, and cancels queued tasks.
+Install the mobile dependencies with `npm --prefix apps/mobile install`, then start Expo with `npm run mobile:start`. Use the Expo Go app or a development build to open the project on iOS or Android. The client stores the host URL and remote token with Expo SecureStore, lists tasks, submits requests, cancels queued tasks, and attaches images or documents to requests. Attachments are limited to five files per request and 15 MB per file, validated by the host, and stored locally on the Mac. They are not sent to a model automatically.
 
 For private remote access, install Tailscale on the Mac and phone and sign both into the same tailnet. Find the Mac's Tailscale IPv4 address, then add it to `.env.local`:
 
@@ -47,7 +47,7 @@ MARS_REMOTE_API_TOKEN=your-random-token
 
 Generate a token locally with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. Keep the API's normal local listener on `127.0.0.1`; the dev launcher adds a second listener on the configured Tailscale address and requires the token on non-loopback requests. Enter `http://100.x.x.x:8000` and the same token in the mobile app. The host must be in Tailscale's `100.64.0.0/10` range. The remote listener is disabled until both values are set.
 
-The mobile client currently supports task review, request submission, and queued cancellation. Approval notifications, file and image submission, remote Mac controls, and running-task cancellation need later Plane One and execution-service work.
+The mobile client currently supports task review, request submission, queued cancellation, and file or image attachments. Approval notifications, mobile voice, remote Mac controls, and running-task cancellation need later Plane One and execution-service work.
 
 ## API configuration
 
@@ -57,4 +57,4 @@ The Voice Centre sends a submitted message and up to eight recent local messages
 
 ## Current scope
 
-The desktop shell, Voice Centre, local task API, authenticated Tailscale listener, Expo mobile task client, and CLI are implemented as the first Experience Plane slices. The API supports task creation, listing, inspection, and queued cancellation. Voice history and personal preferences are stored locally on each device. The Voice Centre supports explicit-submit text or speech conversations with the configured model provider and read-aloud playback; task execution remains disconnected. The Model Gateway supports stateless Gemini requests, structured outputs, local usage accounting, and an explicitly enabled Groq fallback. Live provider connectivity has not yet been verified successfully. The web preview uses host speech support when available; the macOS app routes voice input through Apple's on-device Speech framework after microphone and speech permissions are granted. Native voice recognition currently requires macOS 13 or later. Wake-word activation, continuous hands-free conversation, approval notifications, mobile voice, file submission, third-party integrations, task execution, and cross-device memory remain incomplete.
+The desktop shell, Voice Centre, local task and project API, authenticated Tailscale listener, Expo mobile task client, and CLI are implemented as the first Experience Plane slices. The API supports task creation, attachment upload, listing, inspection, queued cancellation, project create/archive, and current registry status. Voice history and personal preferences are stored locally on each device. The Voice Centre supports explicit-submit text or speech conversations with the configured model provider and read-aloud playback; task execution remains disconnected. The Model Gateway supports stateless Gemini requests, structured outputs, local usage accounting, and an explicitly enabled Groq fallback. Live provider connectivity has not yet been verified successfully. The web preview uses host speech support when available; the macOS app routes voice input through Apple's on-device Speech framework after microphone and speech permissions are granted. Native voice recognition currently requires macOS 13 or later. Wake-word activation, continuous hands-free conversation, approval notifications, mobile voice, remote Mac controls, third-party integrations, task execution, and cross-device memory remain incomplete.
