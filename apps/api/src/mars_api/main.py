@@ -789,6 +789,11 @@ def generate_text(payload: GenerateRequest) -> GenerateResponse:
                     detail="The model provider rate limit was reached.",
                     headers=headers,
                 ) from exc
+            if exc.status_code is None and exc.retryable:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Could not connect to the model provider. Check network access from the MARS host and try again.",
+                ) from exc
             status_code = 503 if exc.retryable else 502
             raise HTTPException(status_code=status_code, detail="The model provider request failed.") from exc
 

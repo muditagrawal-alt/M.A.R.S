@@ -686,6 +686,24 @@ def test_model_generation_rejects_blank_prompt_and_hides_provider_errors(tmp_pat
     assert "sensitive" not in failed.text
 
 
+def test_model_generation_reports_connection_failures_without_provider_details(tmp_path, monkeypatch):
+    class OfflineProvider:
+        def generate(self, prompt, model, max_output_tokens, response_schema=None):
+            raise ModelProviderError("private upstream response", retryable=True)
+
+    monkeypatch.setattr(
+        main,
+        "model_gateway",
+        ModelGateway(api_key="fake-key", provider=OfflineProvider()),
+    )
+    with make_client(tmp_path, monkeypatch) as client:
+        response = client.post("/api/v1/models/generate", json={"prompt": "Hello"})
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Could not connect to the model provider. Check network access from the MARS host and try again."
+    assert "private upstream response" not in response.text
+
+
 def test_gemini_adapter_uses_stateless_interactions_and_reads_usage(monkeypatch):
     calls = []
 
