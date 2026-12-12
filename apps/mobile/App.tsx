@@ -13,6 +13,8 @@ import {
 } from 'react-native'
 import { StatusBar } from 'expo-status-bar'
 import * as Notifications from 'expo-notifications'
+import * as FileSystem from 'expo-file-system/legacy'
+import * as Sharing from 'expo-sharing'
 import * as SecureStore from 'expo-secure-store'
 import * as DocumentPicker from 'expo-document-picker'
 import * as ImagePicker from 'expo-image-picker'
@@ -40,6 +42,7 @@ type Task = {
 type Memory = { id: string; text: string; created_at: string; updated_at: string }
 type Project = { id: string; name: string; description: string; status: 'active' | 'archived'; created_at: string }
 type ProjectMemory = { id: string; project_id: string; text: string; created_at: string; updated_at: string }
+type ProjectFile = { id: string; project_id: string; filename: string; media_type: string; size_bytes: number; sha256: string; created_at: string }
 type ApprovalRequest = { id: string; title: string; detail: string; source: string; task_id: string | null; status: 'pending' | 'approved' | 'rejected'; created_at: string; updated_at: string }
 type VoiceMessage = { id: string; role: 'user' | 'assistant'; text: string; provider?: string; model?: string }
 type VoiceLocale = 'en-IN' | 'hi-IN' | 'en-US'
@@ -48,6 +51,7 @@ type PendingAttachment = { uri: string; name: string; mimeType: string; size?: n
 type SavedAttachment = { id: string; task_id: string; filename: string; media_type: string; size_bytes: number; sha256: string; created_at: string }
 
 const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024
+const MAX_PROJECT_FILE_BYTES = 15 * 1024 * 1024
 const MAX_ATTACHMENTS = 5
 const ACCEPTED_EXTENSIONS = new Set(['.csv', '.docx', '.heic', '.heif', '.jpeg', '.jpg', '.json', '.md', '.pdf', '.png', '.txt', '.webp'])
 const DOCUMENT_TYPES = [
@@ -140,6 +144,27 @@ async function uploadTaskAttachment(baseUrl: string, token: string, taskId: stri
   return response.json() as Promise<SavedAttachment>
 }
 
+async function uploadProjectFile(baseUrl: string, token: string, projectId: string, file: PendingAttachment): Promise<ProjectFile> {
+  const form = new FormData()
+  form.append('file', { uri: file.uri, name: file.name, type: file.mimeType } as unknown as Blob)
+  const response = await fetch(`${baseUrl}/api/v1/projects/${encodeURIComponent(projectId)}/files`, {
+    method: 'POST',
+    headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
+    body: form,
+  })
+  if (!response.ok) {
+    let detail = `The MARS API returned ${response.status}.`
+    try {
+      const payload = await response.json() as { detail?: string }
+      if (payload.detail) detail = payload.detail
+    } catch {
+      // Keep the status-based message if the host returned a non-JSON error.
+    }
+    throw new Error(detail)
+  }
+  return response.json() as Promise<ProjectFile>
+}
+
 function extensionOf(filename: string) {
   const dot = filename.lastIndexOf('.')
   return dot >= 0 ? filename.slice(dot).toLowerCase() : ''
@@ -167,6 +192,9 @@ export default function App() {
   const [localAlertsMessage, setLocalAlertsMessage] = useState('')
   const [selectedProjectId, setSelectedProjectId] = useState('')
   const [projectMemories, setProjectMemories] = useState<ProjectMemory[]>([])
+  const [projectFiles, setProjectFiles] = useState<ProjectFile[]>([])
+  const [projectFileMessage, setProjectFileMessage] = useState('')
+  const [sharingProjectFileId, setSharingProjectFileId] = useState<string | null>(null)
   const [projectMemoryDraft, setProjectMemoryDraft] = useState('')
   const [editingProjectMemoryId, setEditingProjectMemoryId] = useState<string | null>(null)
   const [projectMemoryEditDraft, setProjectMemoryEditDraft] = useState('')
@@ -284,11 +312,18 @@ export default function App() {
         : remoteProjects[0]?.id ?? ''
       let remoteProjectMemories: ProjectMemory[] = []
       let projectMemoryLoadError = ''
+      let remoteProjectFiles: ProjectFile[] = []
+      let projectFileLoadError = ''
       if (activeProjectId) {
         try {
           remoteProjectMemories = await apiRequest<ProjectMemory[]>(baseUrl, token, `/api/v1/projects/${encodeURIComponent(activeProjectId)}/memories?limit=200`)
         } catch (error) {
           projectMemoryLoadError = error instanceof Error ? error.message : 'Project notes could not be loaded.'
+        }
+        try {
+          remoteProjectFiles = await apiRequest<ProjectFile[]>(baseUrl, token, `/api/v1/projects/${encodeURIComponent(activeProjectId)}/files?limit=50`)
+        } catch (error) {
+          projectFileLoadError = error instanceof Error ? error.message : 'Project files could not be loaded.'
         }
       }
       setTasks(remoteTasks)
@@ -298,6 +333,8 @@ export default function App() {
       setSelectedProjectId(activeProjectId)
       setProjectMemories(remoteProjectMemories)
       setProjectMemoryMessage(projectMemoryLoadError)
+      setProjectFiles(remoteProjectFiles)
+      setProjectFileMessage(projectFileLoadError)
       setConnectionState('connected')
       setMessage('')
       setLastUpdated(new Date().toISOString())
@@ -341,6 +378,8 @@ export default function App() {
         approvalBaselineReadyRef.current = false
         setSelectedProjectId('')
         setProjectMemories([])
+        setProjectFiles([])
+        setProjectFileMessage('')
         setVoiceMessages([])
         setVoiceDraft('')
         setVoiceStatus('')
@@ -379,6 +418,8 @@ export default function App() {
               approvalBaselineReadyRef.current = false
               setSelectedProjectId('')
               setProjectMemories([])
+              setProjectFiles([])
+              setProjectFileMessage('')
               setProjectMemoryDraft('')
               setEditingProjectMemoryId(null)
               setProjectMemoryEditDraft('')
@@ -604,6 +645,103 @@ export default function App() {
     } finally {
       setBusy(false)
     }
+  }
+
+  const uploadProjectDocument = async () => {
+    if (!selectedProjectId || !token || busy || projects.find((project) => project.id === selectedProjectId)?.status !== 'active') return
+    setBusy(true)
+    setProjectFileMessage('')
+    try {
+      const result = await DocumentPicker.getDocumentAsync({
+        type: [
+          'application/pdf',
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          'text/plain',
+          'text/markdown',
+          'text/csv',
+          'application/json',
+          'image/png',
+          'image/jpeg',
+          'image/heic',
+          'image/heif',
+          'image/webp',
+        ],
+        copyToCacheDirectory: true,
+        multiple: false,
+      })
+      if (result.canceled || !result.assets[0]) return
+      const asset = result.assets[0]
+      if (asset.size !== undefined && asset.size > MAX_PROJECT_FILE_BYTES) {
+        setProjectFileMessage('Project files must be 15 MB or smaller.')
+        return
+      }
+      const saved = await uploadProjectFile(baseUrl, token, selectedProjectId, {
+        uri: asset.uri,
+        name: asset.name,
+        mimeType: asset.mimeType || 'application/octet-stream',
+        size: asset.size,
+      })
+      setProjectFiles((current) => [saved, ...current.filter((file) => file.id !== saved.id)])
+      setProjectFileMessage(`${saved.filename} uploaded to this project on your MARS host.`)
+    } catch (error) {
+      setProjectFileMessage(error instanceof Error ? error.message : 'The project file could not be uploaded.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const shareProjectFile = async (file: ProjectFile) => {
+    if (!baseUrl || !token || Platform.OS === 'web') {
+      setProjectFileMessage('Opening project files is available in the iOS or Android app.')
+      return
+    }
+    setSharingProjectFileId(file.id)
+    setProjectFileMessage('Downloading file from your MARS host…')
+    try {
+      if (!FileSystem.cacheDirectory) throw new Error('Device storage is unavailable.')
+      if (!(await Sharing.isAvailableAsync())) throw new Error('The system share sheet is unavailable on this device.')
+      const safeName = file.filename.replace(/[^A-Za-z0-9._-]/g, '_').slice(-120)
+      const destination = `${FileSystem.cacheDirectory}mars-${file.id}-${safeName}`
+      const download = await FileSystem.downloadAsync(
+        `${baseUrl}/api/v1/projects/${encodeURIComponent(file.project_id)}/files/${encodeURIComponent(file.id)}/download`,
+        destination,
+        { headers: { Authorization: `Bearer ${token}` } },
+      )
+      if (download.status < 200 || download.status >= 300) {
+        throw new Error(`The MARS host could not download this file (HTTP ${download.status}).`)
+      }
+      await Sharing.shareAsync(download.uri, { mimeType: file.media_type, dialogTitle: file.filename })
+      setProjectFileMessage(`${file.filename} opened in the system share sheet.`)
+    } catch (error) {
+      setProjectFileMessage(error instanceof Error ? error.message : 'The project file could not be opened.')
+    } finally {
+      setSharingProjectFileId(null)
+    }
+  }
+
+  const removeProjectFile = (file: ProjectFile) => {
+    Alert.alert('Delete this project file?', `${file.filename} will be removed from your MARS host.`, [
+      { text: 'Keep file', style: 'cancel' },
+      {
+        text: 'Delete',
+        style: 'destructive',
+        onPress: () => {
+          void (async () => {
+            setBusy(true)
+            setProjectFileMessage('')
+            try {
+              await apiRequest<void>(baseUrl, token, `/api/v1/projects/${encodeURIComponent(file.project_id)}/files/${encodeURIComponent(file.id)}`, { method: 'DELETE' })
+              setProjectFiles((current) => current.filter((entry) => entry.id !== file.id))
+              setProjectFileMessage(`${file.filename} removed from this project.`)
+            } catch (error) {
+              setProjectFileMessage(error instanceof Error ? error.message : 'The project file could not be removed.')
+            } finally {
+              setBusy(false)
+            }
+          })()
+        },
+      },
+    ])
   }
 
   const decideApproval = async (approval: ApprovalRequest, decision: 'approve' | 'reject') => {
@@ -886,7 +1024,7 @@ export default function App() {
             {projects.length ? <>
               <Text style={styles.fieldLabel}>Project</Text>
               <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.projectChoices}>
-                {projects.map((project) => <Pressable accessibilityRole="button" accessibilityState={{ selected: selectedProjectId === project.id }} key={project.id} onPress={() => { setSelectedProjectId(project.id); setProjectMemories([]); setEditingProjectMemoryId(null); setProjectMemoryEditDraft(''); setProjectMemoryMessage('') }} style={[styles.projectChoice, selectedProjectId === project.id && styles.projectChoiceSelected]}><Text numberOfLines={1} style={[styles.projectChoiceText, selectedProjectId === project.id && styles.projectChoiceTextSelected]}>{project.name}{project.status === 'archived' ? ' · archived' : ''}</Text></Pressable>)}
+                {projects.map((project) => <Pressable accessibilityRole="button" accessibilityState={{ selected: selectedProjectId === project.id }} key={project.id} onPress={() => { setSelectedProjectId(project.id); setProjectMemories([]); setProjectFiles([]); setProjectFileMessage(''); setEditingProjectMemoryId(null); setProjectMemoryEditDraft(''); setProjectMemoryMessage('') }} style={[styles.projectChoice, selectedProjectId === project.id && styles.projectChoiceSelected]}><Text numberOfLines={1} style={[styles.projectChoiceText, selectedProjectId === project.id && styles.projectChoiceTextSelected]}>{project.name}{project.status === 'archived' ? ' · archived' : ''}</Text></Pressable>)}
               </ScrollView>
               <Text style={styles.fieldLabel}>Add project context</Text>
               <TextInput
@@ -912,6 +1050,21 @@ export default function App() {
                 </>}
               </View>)}
               {!projectMemories.length ? <Text style={styles.memoryEmpty}>No project notes saved yet.</Text> : null}
+              <View style={styles.projectFilesHeading}>
+                <View><Text style={styles.projectFilesTitle}>Project files</Text><Text style={styles.projectFilesSubtitle}>{projectFiles.length} stored on your MARS host</Text></View>
+                <Pressable accessibilityRole="button" disabled={!token || busy || projects.find((project) => project.id === selectedProjectId)?.status !== 'active'} onPress={() => void uploadProjectDocument()} style={[styles.projectFileUpload, (!token || busy || projects.find((project) => project.id === selectedProjectId)?.status !== 'active') && styles.disabledButton]}><Text style={styles.projectFileUploadText}>{busy ? 'Working…' : 'Upload file'}</Text></Pressable>
+              </View>
+              {projectFileMessage ? <Text accessibilityLiveRegion="polite" style={styles.projectMemoryStatus}>{projectFileMessage}</Text> : null}
+              {projectFiles.map((file) => <View key={file.id} style={styles.projectFileRow}>
+                <View style={styles.projectFileCopy}>
+                  <Text numberOfLines={2} style={styles.projectFileName}>{file.filename}</Text>
+                  <Text style={styles.projectFileMeta}>{(file.size_bytes / (1024 * 1024)).toFixed(1)} MB · {readableTime(file.created_at)}</Text>
+                </View>
+                {Platform.OS !== 'web' ? <Pressable accessibilityRole="button" disabled={sharingProjectFileId !== null || busy} onPress={() => void shareProjectFile(file)}><Text style={styles.projectFileAction}>{sharingProjectFileId === file.id ? 'Opening…' : 'Open'}</Text></Pressable> : null}
+                <Pressable accessibilityRole="button" disabled={busy || !token} onPress={() => removeProjectFile(file)}><Text style={styles.removeAttachmentText}>Remove</Text></Pressable>
+              </View>)}
+              {!projectFiles.length ? <Text style={styles.memoryEmpty}>No files saved in this project yet.</Text> : null}
+              <Text style={styles.memoryPrivacy}>Project files stay on your MARS host and are not sent to a model automatically. Up to 50 files per project, 15 MB each.</Text>
             </> : <View style={styles.projectMemoryEmpty}><Text style={styles.emptyTitle}>No projects on this host</Text><Text style={styles.emptyText}>Create a project in Workspace to keep its decisions and context together.</Text></View>}
           </View>
 
@@ -1048,6 +1201,16 @@ const styles = StyleSheet.create({
   projectMemoryActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 14 },
   projectMemoryActionText: { color: '#c6d6b7', fontSize: 8, fontWeight: '600', padding: 5 },
   projectMemoryEmpty: { alignItems: 'center', padding: 15 },
+  projectFilesHeading: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10, borderTopWidth: 1, borderTopColor: '#3b423a', paddingTop: 13, marginTop: 7, marginBottom: 7 },
+  projectFilesTitle: { color: '#dce3d4', fontSize: 10, fontWeight: '700' },
+  projectFilesSubtitle: { color: '#92998e', fontSize: 8, marginTop: 4 },
+  projectFileUpload: { minHeight: 30, justifyContent: 'center', borderWidth: 1, borderColor: '#65705e', borderRadius: 5, paddingHorizontal: 10 },
+  projectFileUploadText: { color: '#d5dfcb', fontSize: 8, fontWeight: '700' },
+  projectFileRow: { flexDirection: 'row', alignItems: 'center', gap: 9, borderTopWidth: 1, borderTopColor: '#3b423a', paddingVertical: 9 },
+  projectFileCopy: { flex: 1, minWidth: 0 },
+  projectFileName: { color: '#d7ddcf', fontSize: 9, lineHeight: 13 },
+  projectFileMeta: { color: '#858d81', fontSize: 8, marginTop: 3 },
+  projectFileAction: { color: '#c6d6b7', fontSize: 8, fontWeight: '600', padding: 5 },
   approvalStatus: { color: '#c9d7bd', fontSize: 9, lineHeight: 14, marginBottom: 9 },
   localAlertsRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12, borderWidth: 1, borderColor: '#41483f', borderRadius: 8, paddingVertical: 10, paddingHorizontal: 11, marginBottom: 12, backgroundColor: '#242a24' },
   localAlertsCopy: { flex: 1 },
