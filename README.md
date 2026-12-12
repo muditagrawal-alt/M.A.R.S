@@ -48,6 +48,29 @@ Generate the token locally with `python -c "import secrets; print(secrets.token_
 
 The mobile client currently supports task review, request submission, queued cancellation, shared personal preferences and project memories, project file upload and opening, explicit-submit voice and text chat, an in-app approval inbox, on-device approval alerts, and file or image attachments. Project files stay on the host until you choose Open; M.A.R.S downloads the selected file to device cache and opens the system share sheet. The inbox refreshes with host data while the app is open. On-device alerts are optional and only fire when the app is open and checking for new requests; they contain no request title or detail. Remote push alerts are opt-in; Expo receives the device push token and a generic notice, while approval titles and details stay on the M.A.R.S host. Remote delivery requires an EAS project ID plus configured Apple and Google push credentials; no additional API key belongs in `.env`. Approval decisions are recorded but do not execute actions. Remote Mac controls and running-task cancellation need later Plane One and execution-service work.
 
+### Set up remote push with EAS
+
+Remote approval push is implemented in the app and API. Complete the platform setup below before the mobile app's **Enable** button becomes available. Expo Go cannot receive push notifications for SDK 53 and newer; install an EAS development or preview build on the device you want to test.
+
+1. From `apps/mobile`, sign in to Expo and link or create the M.A.R.S EAS project:
+
+   ```sh
+   npx eas-cli@latest login
+   npx eas-cli@latest init
+   npx eas-cli@latest build:configure
+   ```
+
+   `eas init` writes the account owner and `extra.eas.projectId` into `apps/mobile/app.json`. Review and commit those app configuration changes. The EAS project ID is configuration, not an API key.
+
+2. Configure credentials for each platform you plan to use:
+
+   - **iOS:** Run `npx eas-cli@latest build --platform ios --profile preview` and follow the prompts to create or select the Apple Push Notification service key. Apple push credentials require Apple Developer Program membership.
+   - **Android:** Create or select a Firebase project with Firebase Cloud Messaging enabled. Set `expo.android.googleServicesFile` in `app.json` to the downloaded `google-services.json`, then upload the Firebase service-account JSON for FCM v1 using `npx eas-cli@latest credentials --platform android`. Keep the service-account JSON private and out of Git.
+
+3. Build and install the platform build on your device. Open M.A.R.S, connect to the host over Tailscale, and tap **Enable** under **Remote push alerts**. The device token is stored on that M.A.R.S host. When an approval is created, the host sends Expo the stored token, a generic title and body, and an `approval.pending` marker; the approval title and details stay on the host. Tapping the alert opens and refreshes the approval inbox.
+
+No extra provider key or push API key is needed in `.env`. See Expo's [EAS CLI guide](https://docs.expo.dev/eas/cli/), [push setup guide](https://docs.expo.dev/push-notifications/push-notifications-setup/), and [FCM v1 credentials guide](https://docs.expo.dev/push-notifications/fcm-credentials/) for account and credential steps.
+
 ## API configuration
 
 Copy `.env.example` to `.env.local` or `.env` to configure the local API, data directory, or Model Gateway. The API reads `.env.local` first, then uses `.env` for values that are not already set. Gemini is the default primary provider. NVIDIA NIM can be selected for general Model Gateway requests with `MARS_PRIMARY_PROVIDER=nvidia`, `NVIDIA_API_KEY`, and `MARS_NVIDIA_MODEL`; the key alone does not route Voice Centre messages to NVIDIA. The NVIDIA adapter uses the [NIM chat completions API](https://docs.api.nvidia.com/nim/reference/llm-apis). Groq can be added as an optional fallback with `GROQ_API_KEY` and `MARS_GROQ_MODEL`; fallback remains disabled until `MARS_ENABLE_PROVIDER_FALLBACK=true`. Explicit Voice Centre messages use Gemini, with Groq used only when fallback is enabled; they never use NVIDIA. `VITE_` values are bundled into the client; never put model-provider secrets or private access tokens in them. Requests are capped by `MARS_MAX_OUTPUT_TOKENS` and the daily token allowance in `MARS_DAILY_TOKEN_LIMIT`.
