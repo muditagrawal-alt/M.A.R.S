@@ -62,12 +62,13 @@ Remote approval push is implemented in the app and API. Complete the platform se
 
    `eas init` writes the account owner and `extra.eas.projectId` into `apps/mobile/app.json`. Review and commit those app configuration changes. The EAS project ID is configuration, not an API key.
 
-2. Configure credentials for each platform you plan to use:
+2. Configure credentials for Android push:
 
-   - **iOS:** Run `npx eas-cli@latest build --platform ios --profile preview` and follow the prompts to create or select the Apple Push Notification service key. Apple push credentials require Apple Developer Program membership.
-   - **Android:** Create or select a Firebase project with Firebase Cloud Messaging enabled. Set `expo.android.googleServicesFile` in `app.json` to the downloaded `google-services.json`, then upload the Firebase service-account JSON for FCM v1 using `npx eas-cli@latest credentials --platform android`. Keep the service-account JSON private and out of Git.
+   - Create or select a Firebase project and register an Android app with package name `com.mars.mobile`.
+   - Download `google-services.json` into `apps/mobile/google-services.json`. It contains public app identifiers, is ignored by Git, and is included in EAS builds through `.easignore`.
+   - In Firebase project settings, create a service-account private key for FCM v1. Keep that JSON outside the repository and out of chat. Upload it to Expo with `npx eas-cli@latest credentials --platform android`; Expo stores it as the project's Android push credential. Never commit or add that key to `.env`.
 
-3. Build and install the platform build on your device. Open M.A.R.S, connect to the host over Tailscale, and tap **Enable** under **Remote push alerts**. The device token is stored on that M.A.R.S host. When an approval is created, the host sends Expo the stored token, a generic title and body, and an `approval.pending` marker; the approval title and details stay on the host. Tapping the alert opens and refreshes the approval inbox.
+3. Rebuild and install the Android app after adding the Firebase config. Open M.A.R.S, connect to the host over Tailscale, and tap **Enable** under **Remote push alerts**. The device token is stored on that M.A.R.S host. When an approval is created, the host sends Expo the stored token, a generic title and body, and an `approval.pending` marker; the approval title and details stay on the host. Tapping the alert opens and refreshes the approval inbox. iOS push credentials are a separate setup.
 
 No extra provider key or push API key is needed in `.env`. See Expo's [EAS CLI guide](https://docs.expo.dev/eas/cli/), [push setup guide](https://docs.expo.dev/push-notifications/push-notifications-setup/), and [FCM v1 credentials guide](https://docs.expo.dev/push-notifications/fcm-credentials/) for account and credential steps.
 

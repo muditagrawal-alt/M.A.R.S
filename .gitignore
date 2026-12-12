@@ -14,3 +14,7 @@ src-tauri/gen/schemas/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+# Firebase client config is kept local; EAS includes it via .easignore for Android builds.
+apps/mobile/google-services.json
+apps/mobile/*service-account*.json
+apps/mobile/*firebase-adminsdk*.json
