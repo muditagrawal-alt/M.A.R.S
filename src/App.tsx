@@ -33,7 +33,7 @@ import {
 } from '@phosphor-icons/react'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { cancelMarsTask, createMarsTask, generateMarsResponse, getMarsApprovals, getMarsCapabilities, getMarsHealth, getMarsIntegrations, getMarsLogs, getMarsModelStatus, getMarsTasks, subscribeToMarsEvents, toUiTask, type ApiModelStatus, type ApiRegistry } from './api'
+import { archiveMarsProject, cancelMarsTask, createMarsProject, createMarsTask, generateMarsResponse, getMarsApprovals, getMarsCapabilities, getMarsHealth, getMarsIntegrations, getMarsLogs, getMarsModelStatus, getMarsProjects, getMarsTasks, subscribeToMarsEvents, toUiTask, type ApiModelStatus, type ApiProject, type ApiRegistry } from './api'
 
 type PageKey = 'overview' | 'voice' | 'activity' | 'workspace' | 'integrations' | 'memory' | 'capabilities'
 type TaskStatus = 'Running' | 'Queued' | 'Complete' | 'Cancelled'
@@ -65,6 +65,7 @@ const integrationNames = ['Google Calendar', 'Gmail', 'Slack', 'GitHub', 'Framer
 function App() {
   const [page, setPage] = useState<PageKey>('overview')
   const [tasks, setTasks] = useState<Task[]>([])
+  const [projects, setProjects] = useState<ApiProject[]>([])
   const [apiState, setApiState] = useState<'checking' | 'connected' | 'offline'>('checking')
   const [modelStatus, setModelStatus] = useState<ApiModelStatus | null>(null)
   const [capabilityRegistry, setCapabilityRegistry] = useState<ApiRegistry | null>(null)
@@ -183,8 +184,9 @@ function App() {
     const refreshTasks = async () => {
       try {
         await getMarsHealth()
-        const [remoteTasks, remoteModelStatus, remoteCapabilities, remoteIntegrations, remoteApprovals, recentLogs] = await Promise.all([
+        const [remoteTasks, remoteProjects, remoteModelStatus, remoteCapabilities, remoteIntegrations, remoteApprovals, recentLogs] = await Promise.all([
           getMarsTasks(),
+          getMarsProjects().catch(() => null),
           getMarsModelStatus().catch(() => null),
           getMarsCapabilities().catch(() => null),
           getMarsIntegrations().catch(() => null),
@@ -194,6 +196,7 @@ function App() {
         if (!active) return
         setApiState('connected')
         setTasks(remoteTasks.map(toUiTask))
+        setProjects(remoteProjects ?? [])
         setModelStatus(remoteModelStatus)
         setCapabilityRegistry(remoteCapabilities)
         setIntegrationRegistry(remoteIntegrations)
@@ -206,6 +209,7 @@ function App() {
       } catch {
         if (active) {
           setApiState('offline')
+          setProjects([])
           setModelStatus(null)
           setCapabilityRegistry(null)
           setIntegrationRegistry(null)
@@ -288,6 +292,32 @@ function App() {
       notify('M.A.R.S could not answer. Check the API connection and model provider status.')
     } finally {
       setIsResponding(false)
+    }
+  }
+
+  const createProject = async (name: string, description: string): Promise<boolean> => {
+    if (apiState !== 'connected') {
+      notify('Connect the local API to save a project.')
+      return false
+    }
+    try {
+      const project = await createMarsProject(name, description)
+      setProjects((current) => [project, ...current.filter((item) => item.id !== project.id)])
+      notify('Project saved locally.')
+      return true
+    } catch {
+      notify('The project could not be saved. Check the local API and try again.')
+      return false
+    }
+  }
+
+  const archiveProject = async (projectId: string) => {
+    try {
+      const project = await archiveMarsProject(projectId)
+      setProjects((current) => current.map((item) => item.id === project.id ? project : item))
+      notify('Project archived. Its details remain available in the workspace.')
+    } catch {
+      notify('The project could not be archived. Refresh the workspace and try again.')
     }
   }
 
@@ -469,6 +499,7 @@ function App() {
           {page === 'overview' && (
             <OverviewScreen
               tasks={tasks}
+              projects={projects}
               commandText={commandText}
               setCommandText={updateTypedCommand}
               isListening={isListening}
@@ -498,7 +529,7 @@ function App() {
             onRemoveEntry={(id) => setConversations((current) => current.filter((entry) => entry.id !== id))}
           />}
           {page === 'activity' && <ActivityScreen tasks={tasks} onToast={notify} onCancelTask={cancelQueuedTask} apiState={apiState} logMessage={activityLogMessage} approvals={approvalRegistry} />}
-          {page === 'workspace' && <WorkspaceScreen onNavigate={setPage} />}
+          {page === 'workspace' && <WorkspaceScreen projects={projects} onCreateProject={createProject} onArchiveProject={archiveProject} />}
           {page === 'integrations' && <IntegrationsScreen onToast={notify} modelStatus={modelStatus} apiState={apiState} registry={integrationRegistry} />}
           {page === 'memory' && <MemoryScreen memories={memories} onSave={saveMemory} onRemove={removeMemory} />}
           {page === 'capabilities' && <CapabilitiesScreen onToast={notify} registry={capabilityRegistry} />}
@@ -542,6 +573,7 @@ function PageHeading({ eyebrow, title, description, action }: { eyebrow: string;
 
 function OverviewScreen({
   tasks,
+  projects,
   commandText,
   setCommandText,
   isListening,
@@ -552,6 +584,7 @@ function OverviewScreen({
   modelStatus,
 }: {
   tasks: Task[]
+  projects: ApiProject[]
   commandText: string
   setCommandText: (value: string) => void
   isListening: boolean
@@ -628,23 +661,17 @@ function OverviewScreen({
 
       <section className="content-section workspace-preview">
         <div className="section-heading">
-          <div><div className="section-title-row"><h2>Workspace</h2><span className="soft-count">02</span></div><p>Projects and context close at hand</p></div>
+          <div><div className="section-title-row"><h2>Workspace</h2><span className="soft-count">{String(projects.length).padStart(2, '0')}</span></div><p>Projects and context close at hand</p></div>
           <button className="text-link" onClick={() => onNavigate('workspace')}>Open workspace<ArrowRight size={15} /></button>
         </div>
         <div className="workspace-strip">
-          <button className="workspace-tile primary-workspace" onClick={() => onNavigate('workspace')}>
-            <span className="tile-overline"><span className="tile-mark"><Sparkle size={14} /></span>ACTIVE PROJECT</span>
-            <strong>M.A.R.S desktop experience</strong>
-            <span className="tile-description">Experience Plane · interface foundation</span>
-            <span className="tile-bottom"><span className="tiny-status-dot" />In progress<ArrowUpRight size={15} /></span>
-          </button>
-          <button className="workspace-tile" onClick={() => onNavigate('workspace')}>
-            <span className="tile-overline"><span className="tile-mark pale"><FileText size={14} /></span>DEMO WORKFLOW</span>
-            <strong>Research to creation</strong>
-            <span className="tile-description">A sample path from source to deliverable</span>
-            <span className="tile-bottom muted"><span>Example workspace</span><ArrowUpRight size={15} /></span>
-          </button>
-          <button className="workspace-add" onClick={() => onNavigate('workspace')}><span><Plus size={18} /></span><strong>Explore workspaces</strong><small>See projects and files</small></button>
+          {projects.length ? projects.slice(0, 2).map((project, index) => <button className="workspace-tile" key={project.id} onClick={() => onNavigate('workspace')}>
+            <span className="tile-overline"><span className={'tile-mark' + (index ? ' pale' : '')}>{index ? <FileText size={14} /> : <Sparkle size={14} />}</span>{project.status === 'active' ? 'ACTIVE PROJECT' : 'ARCHIVED PROJECT'}</span>
+            <strong>{project.name}</strong>
+            <span className="tile-description">{project.description || 'No project description yet.'}</span>
+            <span className={'tile-bottom' + (project.status === 'archived' ? ' muted' : '')}><span className="tiny-status-dot" />{project.status === 'active' ? 'Active' : 'Archived'}<ArrowUpRight size={15} /></span>
+          </button>) : <EmptyState title="No projects yet" detail="Create a workspace project to keep its context close at hand." />}
+          <button className="workspace-add" onClick={() => onNavigate('workspace')}><span><Plus size={18} /></span><strong>Manage projects</strong><small>Open your local workspace</small></button>
         </div>
       </section>
 
@@ -787,17 +814,41 @@ function ActivityScreen({ tasks, onToast, onCancelTask, apiState, logMessage, ap
   )
 }
 
-function WorkspaceScreen({ onNavigate }: { onNavigate: (page: PageKey) => void }) {
+function WorkspaceScreen({ projects, onCreateProject, onArchiveProject }: { projects: ApiProject[]; onCreateProject: (name: string, description: string) => Promise<boolean>; onArchiveProject: (projectId: string) => void }) {
+  const [formOpen, setFormOpen] = useState(false)
+  const [name, setName] = useState('')
+  const [description, setDescription] = useState('')
+
+  const submitProject = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!name.trim()) return
+    const created = await onCreateProject(name, description)
+    if (created) {
+      setName('')
+      setDescription('')
+      setFormOpen(false)
+    }
+  }
+
   return (
     <div className="screen">
-      <PageHeading eyebrow="PROJECTS & CONTEXT" title="Workspace" description="A place for ongoing projects, research, files, and decisions." action={{ label: 'View capabilities', onClick: () => onNavigate('capabilities') }} />
-      <div className="workspace-summary"><div className="workspace-summary-copy"><span className="summary-eyebrow">YOUR WORKSPACE</span><h2>Everything connected to the work.</h2><p>Project memory and generated files will live alongside task history, so M.A.R.S can pick up where you left off.</p></div><div className="workspace-orbit" aria-hidden="true"><div /><span /></div></div>
+      <PageHeading eyebrow="PROJECTS & CONTEXT" title="Workspace" description="Create and archive local project records. Files, research reports, and generated assets are not connected yet." action={{ label: formOpen ? 'Close form' : 'New project', onClick: () => setFormOpen((open) => !open) }} />
+      <div className="workspace-summary"><div className="workspace-summary-copy"><span className="summary-eyebrow">LOCAL PROJECTS</span><h2>{projects.length ? `${projects.length} project${projects.length === 1 ? '' : 's'} in your workspace.` : 'Start with a project.'}</h2><p>Project names and descriptions are stored in the local M.A.R.S database. Files and generated assets will be added when their services are connected.</p></div><div className="workspace-orbit" aria-hidden="true"><div /><span /></div></div>
+      {formOpen && <form className="project-form content-section" onSubmit={submitProject}>
+        <label>Project name<input autoFocus required maxLength={120} value={name} onChange={(event) => setName(event.target.value)} placeholder="For example, M.A.R.S mobile app" /></label>
+        <label>Description<textarea maxLength={2000} value={description} onChange={(event) => setDescription(event.target.value)} placeholder="What is this project about?" /></label>
+        <div className="project-form-actions"><button type="button" className="quiet-action" onClick={() => setFormOpen(false)}>Cancel</button><button type="submit" className="project-create-button" disabled={!name.trim()}>Create project<ArrowRight size={14} /></button></div>
+      </form>}
       <div className="project-grid">
-        <article className="project-card project-featured"><div className="project-top"><span className="project-icon"><Sparkle size={18} /></span><span className="project-state"><i className="status-dot" />In progress</span></div><div className="project-content"><span className="project-type">PRODUCT · EXPERIENCE PLANE</span><h2>M.A.R.S desktop experience</h2><p>The first interface for the personal intelligence system.</p></div><div className="project-bottom"><span><FolderOpen size={14} /> 1 brief attached</span><button className="circle-arrow" aria-label="Open project details" onClick={() => onNavigate('activity')}><ArrowRight size={16} /></button></div></article>
-        <article className="project-card"><div className="project-top"><span className="project-icon muted-icon"><FileText size={18} /></span><span className="project-state example-state">EXAMPLE</span></div><div className="project-content"><span className="project-type">CREATIVE · RESEARCH</span><h2>Research to creation</h2><p>Turn source research into a creative brief and deliverable.</p></div><div className="project-bottom"><span><Clock size={14} /> Workflow concept</span><button className="circle-arrow" aria-label="Open example workflow" onClick={() => onNavigate('capabilities')}><ArrowRight size={16} /></button></div></article>
-        <button className="project-card project-new" onClick={() => onNavigate('capabilities')}><span className="new-project-mark"><Plus size={21} /></span><strong>Start with a capability</strong><span>See what M.A.R.S can connect</span></button>
+        {projects.map((project, index) => <article className={'project-card' + (index === 0 && project.status === 'active' ? ' project-featured' : '')} key={project.id}>
+          <div className="project-top"><span className={'project-icon' + (project.status === 'archived' ? ' muted-icon' : '')}><FolderOpen size={18} /></span><span className={'project-state' + (project.status === 'archived' ? ' example-state' : '')}><i className="status-dot" />{project.status}</span></div>
+          <div className="project-content"><span className="project-type">LOCAL PROJECT · {project.status.toUpperCase()}</span><h2>{project.name}</h2><p>{project.description || 'No description provided.'}</p></div>
+          <div className="project-bottom"><span><FileText size={14} /> Files not connected</span>{project.status === 'active' && <button className="archive-project-button" onClick={() => onArchiveProject(project.id)}>Archive</button>}</div>
+        </article>)}
+        {!projects.length && <div className="project-empty"><EmptyState title="No projects yet" detail="Create a project to start keeping its context in M.A.R.S." /></div>}
+        <button className="project-card project-new" onClick={() => setFormOpen(true)}><span className="new-project-mark"><Plus size={21} /></span><strong>New project</strong><span>Save local project context</span></button>
       </div>
-      <div className="workspace-note"><ShieldCheck size={16} /><span>Workspace files stay local until you connect a service or choose a cloud provider.</span></div>
+      <div className="workspace-note"><ShieldCheck size={16} /><span>Project records stay on this host. File browsing, project-specific memory, and cross-device sync are not connected.</span></div>
     </div>
   )
 }

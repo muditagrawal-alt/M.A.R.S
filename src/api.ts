@@ -47,6 +47,7 @@ export type ApiRegistryItem = { name: string; status: string; detail: string }
 export type ApiRegistry = { state: 'ready' | 'partial' | 'not_connected'; message: string; items: ApiRegistryItem[] }
 export type ApiTaskLog = { id: string; title: string; status: string; detail: string; created_at: string }
 export type ApiTaskLogStatus = { message: string; items: ApiTaskLog[] }
+export type ApiProject = { id: string; name: string; description: string; status: 'active' | 'archived'; created_at: string }
 
 const apiBaseUrl = (import.meta.env?.VITE_MARS_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '')
 
@@ -96,6 +97,21 @@ export function getMarsApprovals() {
 
 export function getMarsLogs(limit = 50) {
   return apiFetch<ApiTaskLogStatus>(`/api/v1/logs?limit=${limit}`)
+}
+
+export function getMarsProjects() {
+  return apiFetch<ApiProject[]>('/api/v1/projects')
+}
+
+export function createMarsProject(name: string, description: string) {
+  return apiFetch<ApiProject>('/api/v1/projects', {
+    method: 'POST',
+    body: JSON.stringify({ name, description }),
+  })
+}
+
+export function archiveMarsProject(projectId: string) {
+  return apiFetch<ApiProject>(`/api/v1/projects/${encodeURIComponent(projectId)}/archive`, { method: 'POST' })
 }
 
 export function generateMarsResponse(

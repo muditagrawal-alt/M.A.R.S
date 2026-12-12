@@ -261,6 +261,19 @@ kbd { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 
 .workspace-orbit span { width: 5px; height: 5px; position: absolute; top: 12px; right: 23px; border-radius: 50%; background: #879b7e; }
 .project-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 17px; }
 .project-card { min-height: 220px; display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 8px; padding: 16px; background: var(--surface-strong); }
+.project-empty { grid-column: span 2; display: flex; align-items: center; min-height: 220px; }
+.project-empty .empty-state { width: 100%; margin: 0; }
+.project-form { display: grid; gap: 12px; margin-top: 15px; padding: 16px; }
+.project-form label { display: grid; gap: 6px; color: #74786f; font-size: 9px; font-weight: 600; }
+.project-form input, .project-form textarea { width: 100%; border: 1px solid #e2e3db; border-radius: 4px; padding: 9px 10px; background: #fffefa; color: #4f534b; font: inherit; font-size: 10px; outline: none; }
+.project-form textarea { min-height: 72px; resize: vertical; }
+.project-form input:focus, .project-form textarea:focus { border-color: #b9c3ae; box-shadow: 0 0 0 2px #edf1e9; }
+.project-form-actions { display: flex; align-items: center; justify-content: flex-end; gap: 14px; }
+.project-form-actions .quiet-action { border: 0; background: transparent; padding: 0; }
+.project-create-button { display: inline-flex; align-items: center; gap: 7px; border: 1px solid #dce2d5; border-radius: 4px; padding: 8px 10px; background: #f1f5ed; color: #596a50; font-size: 9px; font-weight: 600; cursor: pointer; }
+.project-create-button:disabled { cursor: not-allowed; opacity: .5; }
+.archive-project-button { border: 1px solid #e4e5dd; border-radius: 4px; padding: 5px 8px; background: transparent; color: #777b70; font-size: 8px; cursor: pointer; }
+.archive-project-button:hover { border-color: #c9d1c2; background: #f4f6f0; }
 .project-featured { border-color: #d8dfd1; background: #fbfcf8; }
 .project-top { display: flex; align-items: center; justify-content: space-between; }
 .project-icon { width: 34px; height: 34px; display: grid; place-items: center; border-radius: 6px; background: #edf2e8; color: #687861; }
@@ -514,6 +527,7 @@ kbd { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 
   .overview-bottom-grid { grid-template-columns: 1fr; gap: 10px; }
   .principle-note { min-height: 68px; }
   .project-grid { grid-template-columns: 1fr; }
+  .project-empty { grid-column: auto; min-height: 0; }
   .project-card { min-height: 195px; }
   .workspace-summary { min-height: 157px; padding: 20px; }
   .workspace-summary h2 { max-width: 240px; font-size: 19px; }

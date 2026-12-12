@@ -48,6 +48,19 @@ class TaskCreate(BaseModel):
     objective: str = Field(min_length=1, max_length=4000)
 
 
+class ProjectCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=2000)
+
+
+class ProjectRecord(BaseModel):
+    id: str
+    name: str
+    description: str
+    status: Literal["active", "archived"]
+    created_at: str
+
+
 class TaskRecord(BaseModel):
     id: str
     title: str
@@ -146,11 +159,26 @@ def initialize_db() -> None:
             )
             """
         )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
         connection.execute("UPDATE tasks SET agent = 'Not assigned' WHERE agent = 'Supervisor'")
 
 
 def row_to_task(row: sqlite3.Row) -> TaskRecord:
     return TaskRecord(**dict(row))
+
+
+def row_to_project(row: sqlite3.Row) -> ProjectRecord:
+    return ProjectRecord(**dict(row))
 
 
 def is_loopback_host(host: str | None) -> bool:
@@ -434,6 +462,62 @@ def list_tasks(limit: int = 50) -> list[TaskRecord]:
             (bounded_limit,),
         ).fetchall()
     return [row_to_task(row) for row in rows]
+
+
+@app.get("/api/v1/projects", response_model=list[ProjectRecord])
+def list_projects(limit: int = 50) -> list[ProjectRecord]:
+    bounded_limit = max(1, min(limit, 100))
+    with connect_db() as connection:
+        rows = connection.execute(
+            "SELECT id, name, description, status, created_at FROM projects ORDER BY created_at DESC LIMIT ?",
+            (bounded_limit,),
+        ).fetchall()
+    return [row_to_project(row) for row in rows]
+
+
+@app.get("/api/v1/projects/{project_id}", response_model=ProjectRecord)
+def get_project(project_id: str) -> ProjectRecord:
+    with connect_db() as connection:
+        row = connection.execute(
+            "SELECT id, name, description, status, created_at FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    return row_to_project(row)
+
+
+@app.post("/api/v1/projects", response_model=ProjectRecord, status_code=201)
+def create_project(payload: ProjectCreate) -> ProjectRecord:
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Project name must contain text.")
+    project = ProjectRecord(
+        id="PROJ-" + uuid4().hex[:8].upper(),
+        name=name,
+        description=payload.description.strip(),
+        status="active",
+        created_at=datetime.now(UTC).isoformat(),
+    )
+    with connect_db() as connection:
+        connection.execute(
+            "INSERT INTO projects (id, name, description, status, created_at) VALUES (?, ?, ?, ?, ?)",
+            (project.id, project.name, project.description, project.status, project.created_at),
+        )
+    return project
+
+
+@app.post("/api/v1/projects/{project_id}/archive", response_model=ProjectRecord)
+def archive_project(project_id: str) -> ProjectRecord:
+    with connect_db() as connection:
+        connection.execute("UPDATE projects SET status = 'archived' WHERE id = ?", (project_id,))
+        row = connection.execute(
+            "SELECT id, name, description, status, created_at FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    return row_to_project(row)
 
 
 @app.get("/api/v1/tasks/{task_id}", response_model=TaskRecord)

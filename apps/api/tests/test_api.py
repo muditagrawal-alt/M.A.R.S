@@ -108,6 +108,38 @@ def test_logs_expose_saved_task_history_and_label_missing_execution_logs(tmp_pat
     assert "Tool and execution logs are not available yet" in logs.json()["message"]
 
 
+def test_projects_can_be_created_listed_and_archived(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch) as client:
+        created = client.post(
+            "/api/v1/projects",
+            json={"name": "  M.A.R.S research  ", "description": "  Project context  "},
+        )
+        project = created.json()
+        listed = client.get("/api/v1/projects")
+        inspected = client.get(f"/api/v1/projects/{project['id']}")
+        archived = client.post(f"/api/v1/projects/{project['id']}/archive")
+        listed_after_archive = client.get("/api/v1/projects")
+        missing = client.post("/api/v1/projects/PROJ-UNKNOWN/archive")
+
+    assert created.status_code == 201
+    assert project["name"] == "M.A.R.S research"
+    assert project["description"] == "Project context"
+    assert project["status"] == "active"
+    assert listed.json()[0]["id"] == project["id"]
+    assert inspected.status_code == 200
+    assert archived.json()["status"] == "archived"
+    assert listed_after_archive.json()[0]["status"] == "archived"
+    assert missing.status_code == 404
+
+
+def test_project_name_must_contain_text(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch) as client:
+        blank = client.post("/api/v1/projects", json={"name": "   "})
+
+    assert blank.status_code == 422
+    assert blank.json()["detail"] == "Project name must contain text."
+
+
 def test_remote_http_api_requires_a_bearer_token_and_keeps_loopback_access(tmp_path, monkeypatch):
     monkeypatch.delenv("MARS_REMOTE_API_TOKEN", raising=False)
     with make_client(tmp_path, monkeypatch, ("100.64.0.20", 50000)) as remote_client:
