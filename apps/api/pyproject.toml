@@ -5,6 +5,7 @@ description = "Local API for the M.A.R.S Experience Plane"
 requires-python = ">=3.12"
 dependencies = [
   "fastapi>=0.115,<1",
+  "google-genai>=3.9,<4",
   "python-dotenv>=1,<2",
   "uvicorn[standard]>=0.30,<1"
 ]

@@ -13,6 +13,15 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
+from mars_api.models import (
+    GenerateRequest,
+    GenerateResponse,
+    ModelGateway,
+    ModelNotConfiguredError,
+    ModelProviderError,
+    ModelStatus,
+    TokenUsage,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[4]
 load_dotenv(PROJECT_ROOT / ".env.local", override=False)
@@ -32,6 +41,9 @@ class TaskRecord(BaseModel):
     status: Literal["queued", "running", "complete", "cancelled"]
     agent: str
     created_at: str
+
+
+model_gateway = ModelGateway.from_env()
 
 
 class EventHub:
@@ -87,6 +99,19 @@ def initialize_db() -> None:
             )
             """
         )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS model_usage (
+                request_id TEXT PRIMARY KEY,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                input_tokens INTEGER NOT NULL,
+                output_tokens INTEGER NOT NULL,
+                total_tokens INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
 
 
 def row_to_task(row: sqlite3.Row) -> TaskRecord:
@@ -123,6 +148,75 @@ app.add_middleware(
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok", "service": "mars-local-api", "version": app.version}
+
+
+@app.get("/api/v1/models", response_model=ModelStatus)
+def get_model_status() -> ModelStatus:
+    today = datetime.now(UTC).date().isoformat()
+    with connect_db() as connection:
+        row = connection.execute(
+            """
+            SELECT COUNT(*) AS requests, COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                COALESCE(SUM(output_tokens), 0) AS output_tokens
+            FROM model_usage WHERE created_at >= ?
+            """,
+            (today,),
+        ).fetchone()
+    configured = model_gateway.configured
+    return ModelStatus(
+        provider="gemini",
+        model=model_gateway.model,
+        configured=configured,
+        status="ready" if configured else "not_configured",
+        max_output_tokens=model_gateway.max_output_tokens,
+        requests_today=int(row["requests"]),
+        input_tokens_today=int(row["input_tokens"]),
+        output_tokens_today=int(row["output_tokens"]),
+    )
+
+
+@app.post("/api/v1/models/generate", response_model=GenerateResponse)
+def generate_text(payload: GenerateRequest) -> GenerateResponse:
+    prompt = payload.prompt.strip()
+    if not prompt:
+        raise HTTPException(status_code=422, detail="Prompt must contain text.")
+    request_id = "GEN-" + uuid4().hex[:12].upper()
+    created_at = datetime.now(UTC).isoformat()
+    try:
+        result = model_gateway.generate(prompt, payload.max_output_tokens)
+    except ModelNotConfiguredError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Gemini is not configured. Set GEMINI_API_KEY in the backend environment.",
+        ) from exc
+    except ModelProviderError as exc:
+        raise HTTPException(status_code=502, detail="The model provider request failed.") from exc
+
+    with connect_db() as connection:
+        connection.execute(
+            """
+            INSERT INTO model_usage
+                (request_id, provider, model, input_tokens, output_tokens, total_tokens, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                request_id,
+                "gemini",
+                model_gateway.model,
+                result.usage.input_tokens,
+                result.usage.output_tokens,
+                result.usage.total_tokens,
+                created_at,
+            ),
+        )
+    return GenerateResponse(
+        request_id=request_id,
+        provider="gemini",
+        model=model_gateway.model,
+        text=result.text,
+        usage=result.usage,
+        created_at=created_at,
+    )
 
 
 @app.get("/api/v1/tasks", response_model=list[TaskRecord])

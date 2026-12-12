@@ -9,7 +9,9 @@ from rich.table import Table
 
 app = typer.Typer(help="Inspect and submit tasks to the local M.A.R.S instance.")
 task_app = typer.Typer(help="List or create local M.A.R.S tasks.")
+models_app = typer.Typer(help="Inspect configured model providers.")
 app.add_typer(task_app, name="task")
+app.add_typer(models_app, name="models")
 console = Console()
 
 
@@ -72,6 +74,22 @@ def doctor(ctx: typer.Context) -> None:
     console.print(checks)
     if failures:
         raise typer.Exit(code=1)
+
+
+@models_app.command("status")
+def models_status(ctx: typer.Context) -> None:
+    """Show the configured model provider and today's local usage."""
+    status = request(ctx, "GET", "/api/v1/models").json()
+    state = "[green]READY[/green]" if status["configured"] else "[yellow]NOT CONFIGURED[/yellow]"
+    table = Table(title="M.A.R.S model gateway", show_header=False)
+    table.add_row("Provider", status["provider"])
+    table.add_row("Model", status["model"])
+    table.add_row("State", state)
+    table.add_row("Max output tokens", str(status["max_output_tokens"]))
+    table.add_row("Requests today", str(status["requests_today"]))
+    table.add_row("Input tokens today", str(status["input_tokens_today"]))
+    table.add_row("Output tokens today", str(status["output_tokens_today"]))
+    console.print(table)
 
 
 @task_app.command("list")

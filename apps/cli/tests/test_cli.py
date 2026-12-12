@@ -58,6 +58,36 @@ def test_doctor_fails_when_local_api_is_unavailable(monkeypatch):
     assert "Local API" in result.stdout
 
 
+def test_models_status_displays_provider_configuration_and_usage(monkeypatch):
+    calls = []
+
+    def fake_request(method, url, **kwargs):
+        calls.append((method, url))
+        return response(
+            method,
+            url,
+            {
+                "provider": "gemini",
+                "model": "gemini-3.8-flash",
+                "configured": False,
+                "status": "not_configured",
+                "max_output_tokens": 1024,
+                "requests_today": 2,
+                "input_tokens_today": 12,
+                "output_tokens_today": 30,
+            },
+        )
+
+    monkeypatch.setattr(main.httpx, "request", fake_request)
+    result = runner.invoke(main.app, ["models", "status"])
+
+    assert result.exit_code == 0
+    assert "gemini-3.8-flash" in result.stdout
+    assert "NOT CONFIGURED" in result.stdout
+    assert "30" in result.stdout
+    assert calls == [("GET", "http://127.0.0.1:8000/api/v1/models")]
+
+
 def test_task_add_posts_objective_to_local_api(monkeypatch):
     calls = []
 

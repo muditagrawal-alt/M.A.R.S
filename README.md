@@ -24,7 +24,7 @@ npm run dev
 
 The API binds to `127.0.0.1` and stores preview tasks in `data/mars-experience.sqlite3`. It only saves tasks; the Supervisor and execution services are not connected yet. Keep it on loopback; remote access and authentication belong to a later secured phase.
 
-To use the command-line interface, run `npm run cli -- status`, `npm run cli -- doctor`, `npm run cli -- task list`, `npm run cli -- task inspect <task-id>`, `npm run cli -- task add "Review this project"`, or `npm run cli -- task cancel <task-id>`.
+To use the command-line interface, run `npm run cli -- status`, `npm run cli -- doctor`, `npm run cli -- models status`, `npm run cli -- task list`, `npm run cli -- task inspect <task-id>`, `npm run cli -- task add "Review this project"`, or `npm run cli -- task cancel <task-id>`.
 
 ## Run the native desktop app
 
@@ -36,10 +36,10 @@ The native app requires the Rust toolchain and the platform build prerequisites 
 
 ## API configuration
 
-Copy `.env.example` to `.env.local` only if you need to change the local API endpoint or data directory. The frontend and API currently use local preview data, so no third-party API credentials are required. `VITE_` values are bundled into the client; never put model-provider secrets or private access tokens in them.
+Copy `.env.example` to `.env.local` to configure the local API, data directory, or Model Gateway. To enable Gemini, set `GEMINI_API_KEY` in `.env.local` and keep it backend-only. `VITE_` values are bundled into the client; never put model-provider secrets or private access tokens in them. The default model is `gemini-3.8-flash`, and each request is capped by `MARS_MAX_OUTPUT_TOKENS`.
 
-Model-provider credentials will belong in the backend environment when the Model Gateway is implemented. The initial provider in the product brief is Gemini; other providers remain optional and should only be configured when their adapters are added. Native macOS voice input uses Apple's on-device Speech framework and does not require a model-provider key.
+The Model Gateway sends stateless Gemini Interactions requests and records token usage locally without persisting prompts or responses. It does not execute tools or tasks. Native macOS voice input uses Apple's on-device Speech framework and does not require a model-provider key.
 
 ## Current scope
 
-The desktop screens, local task API, WebSocket task events, and CLI are implemented as the first Experience Plane slice. The API supports task creation, listing, inspection, and cancellation while a task is queued; the CLI exposes the same local task flow and can check local service health. The web preview uses host speech support when available; the macOS app routes voice input through Apple's on-device Speech framework after microphone and speech permissions are granted. Native voice recognition currently requires macOS 13 or later. Task planning and execution, application integrations, cross-device memory, and approval enforcement remain future slices. The UI labels preview data and unavailable connections rather than presenting them as live.
+The desktop screens, local task API, WebSocket task events, and CLI are implemented as the first Experience Plane slice. The API supports task creation, listing, inspection, and cancellation while a task is queued; the CLI exposes the same local task flow and can check local service health. The backend also has a stateless Gemini text-generation endpoint and local token-usage reporting; it stays inactive until `GEMINI_API_KEY` is set. The web preview uses host speech support when available; the macOS app routes voice input through Apple's on-device Speech framework after microphone and speech permissions are granted. Native voice recognition currently requires macOS 13 or later. Task planning and execution, application integrations, cross-device memory, and approval enforcement remain future slices. The UI labels preview data and unavailable connections rather than presenting them as live.

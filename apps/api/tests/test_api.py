@@ -1,6 +1,10 @@
+from types import SimpleNamespace
+
+from google import genai
 from fastapi.testclient import TestClient
 
 from mars_api import main
+from mars_api.models import GeminiProvider, ModelGateway, ProviderResult, TokenUsage
 
 
 def make_client(tmp_path, monkeypatch):
@@ -19,6 +23,114 @@ def test_health_reports_local_service(tmp_path, monkeypatch):
         "service": "mars-local-api",
         "version": "0.1.0",
     }
+
+
+def test_model_status_reports_unconfigured_without_exposing_secret(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "model_gateway", ModelGateway(api_key=None, model="test-model"))
+    with make_client(tmp_path, monkeypatch) as client:
+        status = client.get("/api/v1/models")
+        unavailable = client.post("/api/v1/models/generate", json={"prompt": "Hello"})
+
+    assert status.status_code == 200
+    assert status.json()["provider"] == "gemini"
+    assert status.json()["model"] == "test-model"
+    assert status.json()["status"] == "not_configured"
+    assert status.json()["configured"] is False
+    assert unavailable.status_code == 503
+    assert "GEMINI_API_KEY" in unavailable.json()["detail"]
+
+
+def test_model_generation_uses_provider_and_records_token_usage(tmp_path, monkeypatch):
+    class FakeProvider:
+        def __init__(self):
+            self.calls = []
+
+        def generate(self, prompt, model, max_output_tokens):
+            self.calls.append((prompt, model, max_output_tokens))
+            return ProviderResult(
+                text="A concise answer.",
+                usage=TokenUsage(input_tokens=8, output_tokens=4, total_tokens=12),
+            )
+
+    provider = FakeProvider()
+    monkeypatch.setattr(
+        main,
+        "model_gateway",
+        ModelGateway(api_key="fake-key", model="fake-model", max_output_tokens=128, provider=provider),
+    )
+    with make_client(tmp_path, monkeypatch) as client:
+        generated = client.post(
+            "/api/v1/models/generate",
+            json={"prompt": "  Explain task planning.  ", "max_output_tokens": 256},
+        )
+        status = client.get("/api/v1/models")
+
+    assert generated.status_code == 200
+    assert generated.json()["text"] == "A concise answer."
+    assert generated.json()["usage"] == {"input_tokens": 8, "output_tokens": 4, "total_tokens": 12}
+    assert provider.calls == [("Explain task planning.", "fake-model", 128)]
+    assert status.json()["configured"] is True
+    assert status.json()["requests_today"] == 1
+    assert status.json()["input_tokens_today"] == 8
+    assert status.json()["output_tokens_today"] == 4
+    assert "fake-key" not in str(status.json())
+    with main.connect_db() as connection:
+        usage_columns = {row["name"] for row in connection.execute("PRAGMA table_info(model_usage)")}
+    assert "prompt" not in usage_columns
+    assert "response" not in usage_columns
+
+
+def test_model_generation_rejects_blank_prompt_and_hides_provider_errors(tmp_path, monkeypatch):
+    class FailingProvider:
+        def generate(self, prompt, model, max_output_tokens):
+            raise RuntimeError("sensitive provider detail")
+
+    monkeypatch.setattr(
+        main,
+        "model_gateway",
+        ModelGateway(api_key="fake-key", provider=FailingProvider()),
+    )
+    with make_client(tmp_path, monkeypatch) as client:
+        blank = client.post("/api/v1/models/generate", json={"prompt": "   "})
+        failed = client.post("/api/v1/models/generate", json={"prompt": "Hello"})
+
+    assert blank.status_code == 422
+    assert failed.status_code == 502
+    assert failed.json()["detail"] == "The model provider request failed."
+    assert "sensitive" not in failed.text
+
+
+def test_gemini_adapter_uses_stateless_interactions_and_reads_usage(monkeypatch):
+    calls = []
+
+    class FakeInteractions:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(
+                output_text="Generated text.",
+                usage=SimpleNamespace(total_input_tokens=3, total_output_tokens=5, total_tokens=8),
+            )
+
+    class FakeClient:
+        def __init__(self, api_key):
+            calls.append({"api_key": api_key})
+            self.interactions = FakeInteractions()
+
+    monkeypatch.setattr(genai, "Client", FakeClient)
+
+    result = GeminiProvider("fake-key").generate("Explain the API.", "test-model", 96)
+
+    assert result.text == "Generated text."
+    assert result.usage == TokenUsage(input_tokens=3, output_tokens=5, total_tokens=8)
+    assert calls == [
+        {"api_key": "fake-key"},
+        {
+            "model": "test-model",
+            "input": "Explain the API.",
+            "generation_config": {"max_output_tokens": 96},
+            "store": False,
+        },
+    ]
 
 
 def test_task_create_and_list_persist_in_local_database(tmp_path, monkeypatch):
