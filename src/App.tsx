@@ -33,7 +33,7 @@ import {
 } from '@phosphor-icons/react'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { archiveMarsProject, cancelMarsTask, createMarsProject, createMarsTask, generateMarsResponse, getMarsApprovals, getMarsCapabilities, getMarsHealth, getMarsIntegrations, getMarsLogs, getMarsModelStatus, getMarsProjects, getMarsTasks, subscribeToMarsEvents, toUiTask, type ApiModelStatus, type ApiProject, type ApiRegistry } from './api'
+import { archiveMarsProject, cancelMarsTask, createMarsMemory, createMarsProject, createMarsTask, deleteMarsMemory, generateMarsResponse, getMarsApprovals, getMarsCapabilities, getMarsHealth, getMarsIntegrations, getMarsLogs, getMarsMemories, getMarsModelStatus, getMarsProjects, getMarsTasks, subscribeToMarsEvents, toUiTask, updateMarsMemory, type ApiMemory, type ApiModelStatus, type ApiProject, type ApiRegistry } from './api'
 
 type PageKey = 'overview' | 'voice' | 'activity' | 'workspace' | 'integrations' | 'memory' | 'capabilities'
 type TaskStatus = 'Running' | 'Queued' | 'Complete' | 'Cancelled'
@@ -47,7 +47,7 @@ type Task = {
   progress?: number
 }
 
-type MemoryEntry = { id: string; text: string }
+type MemoryEntry = Pick<ApiMemory, 'id' | 'text'> & Partial<Pick<ApiMemory, 'created_at' | 'updated_at'>>
 type ConversationEntry = { id: string; text: string; source: 'voice' | 'text'; createdAt: string; role?: 'user' | 'assistant'; provider?: string; model?: string }
 type VoiceTranscriptPayload = { transcript: string; is_final: boolean }
 
@@ -62,6 +62,15 @@ const navItems = [
 ]
 
 const integrationNames = ['Google Calendar', 'Gmail', 'Slack', 'GitHub', 'Framer', 'Discord']
+
+function readMemorySyncCompleted() {
+  try {
+    return localStorage.getItem('mars-experience-memory-host-synced-v1') === 'true'
+  } catch {
+    return false
+  }
+}
+
 function App() {
   const [page, setPage] = useState<PageKey>('overview')
   const [tasks, setTasks] = useState<Task[]>([])
@@ -94,6 +103,9 @@ function App() {
       return []
     }
   })
+  const memoriesRef = useRef(memories)
+  const memorySyncCompletedRef = useRef(readMemorySyncCompleted())
+  const memorySyncInProgressRef = useRef(false)
   const [conversations, setConversations] = useState<ConversationEntry[]>(() => {
     try {
       const saved = localStorage.getItem('mars-experience-conversations-v1')
@@ -113,6 +125,7 @@ function App() {
   }
 
   useEffect(() => {
+    memoriesRef.current = memories
     try {
       localStorage.setItem('mars-experience-memory-v1', JSON.stringify(memories))
     } catch {
@@ -184,7 +197,7 @@ function App() {
     const refreshTasks = async () => {
       try {
         await getMarsHealth()
-        const [remoteTasks, remoteProjects, remoteModelStatus, remoteCapabilities, remoteIntegrations, remoteApprovals, recentLogs] = await Promise.all([
+        const [remoteTasks, remoteProjects, remoteModelStatus, remoteCapabilities, remoteIntegrations, remoteApprovals, recentLogs, remoteMemories] = await Promise.all([
           getMarsTasks(),
           getMarsProjects().catch(() => null),
           getMarsModelStatus().catch(() => null),
@@ -192,8 +205,32 @@ function App() {
           getMarsIntegrations().catch(() => null),
           getMarsApprovals().catch(() => null),
           getMarsLogs(50).catch(() => null),
+          getMarsMemories().catch(() => null),
         ])
         if (!active) return
+        let syncedMemories: ApiMemory[] | null = memorySyncInProgressRef.current ? null : remoteMemories
+        if (remoteMemories && !memorySyncCompletedRef.current && !memorySyncInProgressRef.current) {
+          memorySyncInProgressRef.current = true
+          try {
+            const hostMemoryIds = new Set(remoteMemories.map((entry) => entry.id))
+            const localMemoriesNotYetOnHost = memoriesRef.current.filter((entry) => !hostMemoryIds.has(entry.id))
+            if (localMemoriesNotYetOnHost.length > 0) {
+              const imported = await Promise.all(
+                localMemoriesNotYetOnHost.map((entry) => createMarsMemory(entry.text, entry.id)),
+              )
+              syncedMemories = [...remoteMemories, ...imported].sort(
+                (a, b) => b.updated_at.localeCompare(a.updated_at),
+              )
+            }
+            memorySyncCompletedRef.current = true
+            try { localStorage.setItem('mars-experience-memory-host-synced-v1', 'true') } catch { /* Keep host data in state if storage is unavailable. */ }
+          } catch {
+            syncedMemories = null
+            notify('Existing preferences could not be copied to the MARS host yet.')
+          } finally {
+            memorySyncInProgressRef.current = false
+          }
+        }
         setApiState('connected')
         setTasks(remoteTasks.map(toUiTask))
         setProjects(remoteProjects ?? [])
@@ -202,6 +239,10 @@ function App() {
         setIntegrationRegistry(remoteIntegrations)
         setApprovalRegistry(remoteApprovals)
         setActivityLogMessage(recentLogs?.message ?? 'Saved task history is available; tool execution logs are not connected.')
+        if (syncedMemories) {
+          memoriesRef.current = syncedMemories
+          setMemories(syncedMemories)
+        }
         if (!eventsStarted) {
           socket = subscribeToMarsEvents(() => { void refreshTasks() })
           eventsStarted = true
@@ -417,17 +458,55 @@ function App() {
     }
   }
 
-  const saveMemory = (text: string) => {
+  const saveMemory = async (text: string): Promise<boolean> => {
     const cleanText = text.trim()
-    if (!cleanText) return
-    const entry = { id: crypto.randomUUID(), text: cleanText }
-    setMemories((current) => [entry, ...current])
-    notify('Preference saved on this device.')
+    if (!cleanText) return false
+    if (apiState !== 'connected') {
+      notify('Connect the local API to save a shared preference.')
+      return false
+    }
+    try {
+      const entry = await createMarsMemory(cleanText)
+      const next = [entry, ...memoriesRef.current.filter((item) => item.id !== entry.id)]
+      memoriesRef.current = next
+      setMemories(next)
+      notify('Preference saved to your MARS host and shared with mobile.')
+      return true
+    } catch {
+      notify('Preference could not be saved. Check the local API and try again.')
+      return false
+    }
   }
 
-  const removeMemory = (id: string) => {
-    setMemories((current) => current.filter((entry) => entry.id !== id))
-    notify('Preference removed from this device.')
+  const updateMemory = async (id: string, text: string): Promise<boolean> => {
+    if (apiState !== 'connected') return false
+    try {
+      const updated = await updateMarsMemory(id, text)
+      const next = [updated, ...memoriesRef.current.filter((entry) => entry.id !== id)]
+      memoriesRef.current = next
+      setMemories(next)
+      notify('Preference updated on your MARS host.')
+      return true
+    } catch {
+      notify('Preference could not be updated. Check the local API and try again.')
+      return false
+    }
+  }
+
+  const removeMemory = async (id: string) => {
+    if (apiState !== 'connected') {
+      notify('Connect the local API to remove a shared preference.')
+      return
+    }
+    try {
+      await deleteMarsMemory(id)
+      const next = memoriesRef.current.filter((entry) => entry.id !== id)
+      memoriesRef.current = next
+      setMemories(next)
+      notify('Preference removed from your MARS host and mobile.')
+    } catch {
+      notify('Preference could not be removed. Check the local API and try again.')
+    }
   }
 
   const pageTitle = navItems.find((item) => item.id === page)?.label ?? 'Overview'
@@ -531,7 +610,7 @@ function App() {
           {page === 'activity' && <ActivityScreen tasks={tasks} onToast={notify} onCancelTask={cancelQueuedTask} apiState={apiState} logMessage={activityLogMessage} approvals={approvalRegistry} />}
           {page === 'workspace' && <WorkspaceScreen projects={projects} onCreateProject={createProject} onArchiveProject={archiveProject} />}
           {page === 'integrations' && <IntegrationsScreen onToast={notify} modelStatus={modelStatus} apiState={apiState} registry={integrationRegistry} />}
-          {page === 'memory' && <MemoryScreen memories={memories} onSave={saveMemory} onRemove={removeMemory} />}
+          {page === 'memory' && <MemoryScreen memories={memories} apiState={apiState} onSave={saveMemory} onUpdate={updateMemory} onRemove={removeMemory} />}
           {page === 'capabilities' && <CapabilitiesScreen onToast={notify} registry={capabilityRegistry} />}
           <footer className="page-footer"><span>{apiState === 'connected' ? 'Local API connected · task execution services are not connected' : 'Local preview data · no services connected'}</span><span>M.A.R.S Experience Plane</span></footer>
         </div>
@@ -678,7 +757,7 @@ function OverviewScreen({
       <div className="overview-bottom-grid">
         <section className="content-section memory-teaser">
           <div className="teaser-icon"><Brain size={19} /></div>
-          <div className="teaser-copy"><h2>Memory, with you in control.</h2><p>Review the preferences and project context M.A.R.S can use.</p></div>
+          <div className="teaser-copy"><h2>Memory, with you in control.</h2><p>Review the preferences you keep in your M.A.R.S profile.</p></div>
           <button className="circle-arrow" onClick={() => onNavigate('memory')} aria-label="Open memory"><ArrowRight size={17} /></button>
         </section>
         <section className="principle-note"><span className="principle-line" /><p>Every consequential action waits for your approval.</p><span className="principle-caption">USER CONTROL · ALWAYS</span></section>
@@ -848,7 +927,7 @@ function WorkspaceScreen({ projects, onCreateProject, onArchiveProject }: { proj
         {!projects.length && <div className="project-empty"><EmptyState title="No projects yet" detail="Create a project to start keeping its context in M.A.R.S." /></div>}
         <button className="project-card project-new" onClick={() => setFormOpen(true)}><span className="new-project-mark"><Plus size={21} /></span><strong>New project</strong><span>Save local project context</span></button>
       </div>
-      <div className="workspace-note"><ShieldCheck size={16} /><span>Project records stay on this host. File browsing, project-specific memory, and cross-device sync are not connected.</span></div>
+      <div className="workspace-note"><ShieldCheck size={16} /><span>Project records stay on this host. Project files and project-specific memory are not connected; personal preferences sync through the host.</span></div>
     </div>
   )
 }
@@ -901,29 +980,44 @@ function integrationDescription(name: string) {
 }
 
 
-function MemoryScreen({ memories, onSave, onRemove }: { memories: MemoryEntry[]; onSave: (text: string) => void; onRemove: (id: string) => void }) {
+function MemoryScreen({ memories, apiState, onSave, onUpdate, onRemove }: {
+  memories: MemoryEntry[]
+  apiState: 'checking' | 'connected' | 'offline'
+  onSave: (text: string) => Promise<boolean>
+  onUpdate: (id: string, text: string) => Promise<boolean>
+  onRemove: (id: string) => Promise<void>
+}) {
   const [draft, setDraft] = useState('')
-  const submit = (event: FormEvent<HTMLFormElement>) => {
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [editDraft, setEditDraft] = useState('')
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    onSave(draft)
-    setDraft('')
+    if (await onSave(draft)) setDraft('')
+  }
+  const submitEdit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (editingId && await onUpdate(editingId, editDraft)) {
+      setEditingId(null)
+      setEditDraft('')
+    }
   }
   return (
     <div className="screen">
-      <PageHeading eyebrow="PERSONALISATION" title="Memory" description="Review and edit what M.A.R.S remembers. Personal preferences are stored on this device in this preview." />
+      <PageHeading eyebrow="PERSONALISATION" title="Memory" description="Manage preferences shared by the desktop and mobile apps. Saved preferences stay in the local MARS database and are not added to model prompts." />
       <div className="memory-layout">
         <section className="memory-main content-section">
           <div className="section-heading"><div><h2>Personal preferences</h2><p>Context you choose to keep for future work</p></div><span className="memory-count">{String(memories.length).padStart(2, '0')}</span></div>
-          <form className="memory-form" onSubmit={submit}><input value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="For example, keep project updates concise…" aria-label="New personal preference" /><button type="submit" disabled={!draft.trim()}><Plus size={16} />Save preference</button></form>
-          {memories.length ? <div className="memory-list">{memories.map((entry) => <article className="memory-item" key={entry.id}><div className="memory-item-icon"><Brain size={16} /></div><p>{entry.text}</p><button aria-label="Delete preference" onClick={() => onRemove(entry.id)}><X size={16} /></button></article>)}</div> : <EmptyState title="Your profile is yours to shape" detail="Add a preference when you want M.A.R.S to remember how you like to work." />}
+          <form className="memory-form" onSubmit={(event) => void submit(event)}><input maxLength={2000} value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="For example, keep project updates concise…" aria-label="New personal preference" /><button type="submit" disabled={!draft.trim() || apiState !== 'connected'}><Plus size={16} />Save preference</button></form>
+          {apiState !== 'connected' && <p className="memory-sync-note">Connect the local API to add, edit, or remove preferences. Your existing items remain visible.</p>}
+          {memories.length ? <div className="memory-list">{memories.map((entry) => <article className="memory-item" key={entry.id}><div className="memory-item-icon"><Brain size={16} /></div>{editingId === entry.id ? <form className="memory-edit-form" onSubmit={(event) => void submitEdit(event)}><input autoFocus maxLength={2000} value={editDraft} onChange={(event) => setEditDraft(event.target.value)} aria-label="Edit personal preference" /><button type="submit" disabled={!editDraft.trim() || apiState !== 'connected'}>Save</button><button type="button" className="memory-cancel-edit" onClick={() => { setEditingId(null); setEditDraft('') }}>Cancel</button></form> : <><p>{entry.text}</p><div className="memory-item-actions"><button disabled={apiState !== 'connected'} onClick={() => { setEditingId(entry.id); setEditDraft(entry.text) }}>Edit</button><button aria-label="Delete preference" disabled={apiState !== 'connected'} onClick={() => void onRemove(entry.id)}><X size={16} /></button></div></>}</article>)}</div> : <EmptyState title="Your profile is yours to shape" detail="Add a preference when you want M.A.R.S to remember how you like to work." />}
         </section>
         <aside className="memory-side">
           <div className="memory-side-heading"><ShieldCheck size={18} /><span>Privacy controls</span></div>
           <h2>Memory stays editable.</h2>
-          <p>Project memories will be separate from personal preferences. You will be able to correct or remove either at any time.</p>
-          <div className="memory-control-row"><span>Personal profile</span><strong>On this device</strong></div>
+          <p>Preferences are stored on the local host and shared with connected M.A.R.S devices. They are not sent to the model provider.</p>
+          <div className="memory-control-row"><span>Personal profile</span><strong>{apiState === 'connected' ? 'On MARS host' : 'Offline · read only'}</strong></div>
           <div className="memory-control-row"><span>Project memory</span><strong>Not connected</strong></div>
-          <div className="memory-control-row"><span>Cloud sync</span><strong>Off</strong></div>
+          <div className="memory-control-row"><span>Host sync</span><strong>{apiState === 'connected' ? 'Connected' : 'Offline'}</strong></div>
         </aside>
       </div>
     </div>

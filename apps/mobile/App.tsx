@@ -25,6 +25,7 @@ type Task = {
   created_at: string
 }
 
+type Memory = { id: string; text: string; created_at: string; updated_at: string }
 type PendingAttachment = { uri: string; name: string; mimeType: string; size?: number }
 type SavedAttachment = { id: string; task_id: string; filename: string; media_type: string; size_bytes: number; sha256: string; created_at: string }
 
@@ -95,6 +96,7 @@ async function apiRequest<T>(baseUrl: string, token: string, path: string, init?
     if (response.status === 404) throw new Error('The MARS API endpoint was not found.')
     throw new Error(`The MARS API returned ${response.status}.`)
   }
+  if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
 }
 
@@ -137,6 +139,8 @@ export default function App() {
   const [token, setToken] = useState('')
   const [tokenDraft, setTokenDraft] = useState('')
   const [tasks, setTasks] = useState<Task[]>([])
+  const [memories, setMemories] = useState<Memory[]>([])
+  const [memoryDraft, setMemoryDraft] = useState('')
   const [objective, setObjective] = useState('')
   const [attachments, setAttachments] = useState<PendingAttachment[]>([])
   const [attachmentTaskId, setAttachmentTaskId] = useState<string | null>(null)
@@ -173,8 +177,12 @@ export default function App() {
     setRefreshing(true)
     try {
       await apiRequest<{ status: string }>(baseUrl, token, '/health')
-      const remoteTasks = await apiRequest<Task[]>(baseUrl, token, '/api/v1/tasks?limit=100')
+      const [remoteTasks, remoteMemories] = await Promise.all([
+        apiRequest<Task[]>(baseUrl, token, '/api/v1/tasks?limit=100'),
+        apiRequest<Memory[]>(baseUrl, token, '/api/v1/memories?limit=500'),
+      ])
       setTasks(remoteTasks)
+      setMemories(remoteMemories)
       setConnectionState('connected')
       setMessage('')
       setLastUpdated(new Date().toISOString())
@@ -236,6 +244,7 @@ export default function App() {
               setToken('')
               setTokenDraft('')
               setTasks([])
+              setMemories([])
               setAttachments([])
               setAttachmentTaskId(null)
               setConnectionState('setup')
@@ -360,6 +369,41 @@ export default function App() {
     }
   }
 
+  const addMemory = async () => {
+    const text = memoryDraft.trim()
+    if (!text || !token || busy) return
+    setBusy(true)
+    setMessage('')
+    try {
+      const memory = await apiRequest<Memory>(baseUrl, token, '/api/v1/memories', {
+        method: 'POST',
+        body: JSON.stringify({ text }),
+      })
+      setMemories((current) => [memory, ...current.filter((entry) => entry.id !== memory.id)])
+      setMemoryDraft('')
+      setMessage('Preference saved to your MARS host. It is not sent to a model automatically.')
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'The preference could not be saved.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const removeMemory = async (memory: Memory) => {
+    if (!token || busy) return
+    setBusy(true)
+    setMessage('')
+    try {
+      await apiRequest<void>(baseUrl, token, `/api/v1/memories/${encodeURIComponent(memory.id)}`, { method: 'DELETE' })
+      setMemories((current) => current.filter((entry) => entry.id !== memory.id))
+      setMessage('Preference removed from your MARS host and connected desktop.')
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'The preference could not be removed.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const connected = connectionState === 'connected'
 
   return (
@@ -417,6 +461,30 @@ export default function App() {
               <Pressable accessibilityRole="button" disabled={busy} onPress={() => void saveConnection()} style={[styles.primaryButton, busy && styles.disabledButton]}><Text style={styles.primaryButtonText}>Save connection</Text></Pressable>
               {token ? <Pressable accessibilityRole="button" disabled={busy} onPress={forgetConnection} style={[styles.secondaryButton, busy && styles.disabledButton]}><Text style={styles.secondaryButtonText}>Forget</Text></Pressable> : null}
             </View>
+          </View>
+
+          <View style={styles.sectionHeading}>
+            <View><Text style={styles.sectionTitle}>Shared preferences</Text><Text style={styles.sectionSubtitle}>{memories.length} saved on your MARS host</Text></View>
+          </View>
+          <View style={styles.card}>
+            <Text style={styles.fieldLabel}>Personal context</Text>
+            <TextInput
+              editable={Boolean(token) && !busy}
+              maxLength={2000}
+              multiline
+              onChangeText={setMemoryDraft}
+              placeholder="For example, keep project updates concise…"
+              placeholderTextColor="#81877d"
+              style={[styles.input, styles.memoryInput]}
+              value={memoryDraft}
+            />
+            <Pressable accessibilityRole="button" disabled={!memoryDraft.trim() || !token || busy} onPress={() => void addMemory()} style={[styles.primaryButton, styles.submitButton, (!memoryDraft.trim() || !token || busy) && styles.disabledButton]}><Text style={styles.primaryButtonText}>Save preference</Text></Pressable>
+            <Text style={styles.memoryPrivacy}>Shared with the connected desktop. Stored on your host and not sent to a model automatically.</Text>
+            {memories.map((memory) => <View key={memory.id} style={styles.memoryRow}>
+              <Text style={styles.memoryText}>{memory.text}</Text>
+              <Pressable accessibilityRole="button" disabled={busy} onPress={() => void removeMemory(memory)}><Text style={styles.removeAttachmentText}>Remove</Text></Pressable>
+            </View>)}
+            {!memories.length ? <Text style={styles.memoryEmpty}>No shared preferences saved yet.</Text> : null}
           </View>
 
           <View style={styles.sectionHeading}>
@@ -495,10 +563,15 @@ const styles = StyleSheet.create({
   fieldLabel: { color: '#aeb5a8', fontSize: 9, fontWeight: '600', marginBottom: 7 },
   input: { minHeight: 42, borderWidth: 1, borderColor: '#4a5148', borderRadius: 7, paddingHorizontal: 11, marginBottom: 13, backgroundColor: '#222822', color: '#f1f1e9', fontSize: 11 },
   objectiveInput: { minHeight: 72, paddingTop: 11, textAlignVertical: 'top' },
+  memoryInput: { minHeight: 58, paddingTop: 10, textAlignVertical: 'top' },
   attachmentActions: { flexDirection: 'row', gap: 9, marginBottom: 7 },
   attachmentButton: { minHeight: 32, justifyContent: 'center', borderWidth: 1, borderColor: '#4b5548', borderRadius: 6, paddingHorizontal: 10 },
   attachmentButtonText: { color: '#c7d0be', fontSize: 9, fontWeight: '600' },
   attachmentHint: { color: '#858d81', fontSize: 8, lineHeight: 13, marginBottom: 8 },
+  memoryPrivacy: { color: '#858d81', fontSize: 8, lineHeight: 13, marginTop: 10, marginBottom: 6 },
+  memoryRow: { flexDirection: 'row', alignItems: 'center', gap: 8, borderTopWidth: 1, borderTopColor: '#3b423a', paddingVertical: 10 },
+  memoryText: { flex: 1, color: '#d7ddcf', fontSize: 9, lineHeight: 14 },
+  memoryEmpty: { color: '#92998e', fontSize: 9, marginTop: 9 },
   attachmentRow: { flexDirection: 'row', alignItems: 'center', gap: 8, borderTopWidth: 1, borderTopColor: '#3b423a', paddingVertical: 8 },
   attachmentCopy: { flex: 1 },
   attachmentName: { color: '#d7ddcf', fontSize: 9 },

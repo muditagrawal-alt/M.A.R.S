@@ -48,6 +48,7 @@ export type ApiRegistry = { state: 'ready' | 'partial' | 'not_connected'; messag
 export type ApiTaskLog = { id: string; title: string; status: string; detail: string; created_at: string }
 export type ApiTaskLogStatus = { message: string; items: ApiTaskLog[] }
 export type ApiProject = { id: string; name: string; description: string; status: 'active' | 'archived'; created_at: string }
+export type ApiMemory = { id: string; text: string; created_at: string; updated_at: string }
 
 const apiBaseUrl = (import.meta.env?.VITE_MARS_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '')
 
@@ -112,6 +113,32 @@ export function createMarsProject(name: string, description: string) {
 
 export function archiveMarsProject(projectId: string) {
   return apiFetch<ApiProject>(`/api/v1/projects/${encodeURIComponent(projectId)}/archive`, { method: 'POST' })
+}
+
+export function getMarsMemories() {
+  return apiFetch<ApiMemory[]>('/api/v1/memories?limit=500')
+}
+
+export function createMarsMemory(text: string, id?: string) {
+  return apiFetch<ApiMemory>('/api/v1/memories', {
+    method: 'POST',
+    body: JSON.stringify({ id, text }),
+  })
+}
+
+export function updateMarsMemory(memoryId: string, text: string) {
+  return apiFetch<ApiMemory>(`/api/v1/memories/${encodeURIComponent(memoryId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ text }),
+  })
+}
+
+export async function deleteMarsMemory(memoryId: string) {
+  const response = await fetch(`${apiBaseUrl}/api/v1/memories/${encodeURIComponent(memoryId)}`, {
+    method: 'DELETE',
+    cache: 'no-store',
+  })
+  if (!response.ok) throw new Error('M.A.R.S API returned ' + response.status)
 }
 
 export function generateMarsResponse(

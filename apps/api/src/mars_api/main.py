@@ -15,7 +15,7 @@ from threading import Lock
 from typing import Any, Literal
 from uuid import uuid4
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from jsonschema import Draft202012Validator, ValidationError as JsonSchemaValidationError
@@ -55,12 +55,28 @@ class ProjectCreate(BaseModel):
     description: str = Field(default="", max_length=2000)
 
 
+class MemoryCreate(BaseModel):
+    id: str | None = Field(default=None, min_length=1, max_length=80)
+    text: str = Field(min_length=1, max_length=2000)
+
+
+class MemoryUpdate(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+
+
 class ProjectRecord(BaseModel):
     id: str
     name: str
     description: str
     status: Literal["active", "archived"]
     created_at: str
+
+
+class MemoryRecord(BaseModel):
+    id: str
+    text: str
+    created_at: str
+    updated_at: str
 
 
 class TaskAttachmentRecord(BaseModel):
@@ -202,6 +218,16 @@ def initialize_db() -> None:
         )
         connection.execute(
             """
+            CREATE TABLE IF NOT EXISTS personal_memories (
+                id TEXT PRIMARY KEY,
+                text TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
             CREATE TABLE IF NOT EXISTS task_attachments (
                 id TEXT PRIMARY KEY,
                 task_id TEXT NOT NULL,
@@ -223,6 +249,10 @@ def row_to_task(row: sqlite3.Row) -> TaskRecord:
 
 def row_to_project(row: sqlite3.Row) -> ProjectRecord:
     return ProjectRecord(**dict(row))
+
+
+def row_to_memory(row: sqlite3.Row) -> MemoryRecord:
+    return MemoryRecord(**dict(row))
 
 
 def row_to_attachment(row: sqlite3.Row) -> TaskAttachmentRecord:
@@ -298,7 +328,7 @@ app.add_middleware(
         "https://tauri.localhost",
     ],
     allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization"],
 )
 
@@ -549,6 +579,84 @@ def list_projects(limit: int = 50) -> list[ProjectRecord]:
             (bounded_limit,),
         ).fetchall()
     return [row_to_project(row) for row in rows]
+
+
+@app.get("/api/v1/memories", response_model=list[MemoryRecord])
+def list_memories(limit: int = 500) -> list[MemoryRecord]:
+    bounded_limit = max(1, min(limit, 500))
+    with connect_db() as connection:
+        rows = connection.execute(
+            "SELECT id, text, created_at, updated_at FROM personal_memories ORDER BY updated_at DESC LIMIT ?",
+            (bounded_limit,),
+        ).fetchall()
+    return [row_to_memory(row) for row in rows]
+
+
+@app.post("/api/v1/memories", response_model=MemoryRecord, status_code=201)
+async def create_memory(payload: MemoryCreate) -> MemoryRecord:
+    text = payload.text.strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="Preference must contain text.")
+    memory_id = payload.id or "MEM-" + uuid4().hex[:12].upper()
+    now = datetime.now(UTC).isoformat()
+    with connect_db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        existing = connection.execute(
+            "SELECT id, text, created_at, updated_at FROM personal_memories WHERE id = ?",
+            (memory_id,),
+        ).fetchone()
+        if existing is not None:
+            if existing["text"] != text:
+                raise HTTPException(status_code=409, detail="A different preference already uses this ID.")
+            return row_to_memory(existing)
+        count = connection.execute("SELECT COUNT(*) AS count FROM personal_memories").fetchone()["count"]
+        if count >= 500:
+            raise HTTPException(status_code=409, detail="The profile can store at most 500 preferences.")
+        connection.execute(
+            "INSERT INTO personal_memories (id, text, created_at, updated_at) VALUES (?, ?, ?, ?)",
+            (memory_id, text, now, now),
+        )
+        row = connection.execute(
+            "SELECT id, text, created_at, updated_at FROM personal_memories WHERE id = ?",
+            (memory_id,),
+        ).fetchone()
+    assert row is not None
+    record = row_to_memory(row)
+    await event_hub.broadcast({"type": "memory.created", "memory": record.model_dump()})
+    return record
+
+
+@app.patch("/api/v1/memories/{memory_id}", response_model=MemoryRecord)
+async def update_memory(memory_id: str, payload: MemoryUpdate) -> MemoryRecord:
+    text = payload.text.strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="Preference must contain text.")
+    updated_at = datetime.now(UTC).isoformat()
+    with connect_db() as connection:
+        cursor = connection.execute(
+            "UPDATE personal_memories SET text = ?, updated_at = ? WHERE id = ?",
+            (text, updated_at, memory_id),
+        )
+        if cursor.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Preference not found.")
+        row = connection.execute(
+            "SELECT id, text, created_at, updated_at FROM personal_memories WHERE id = ?",
+            (memory_id,),
+        ).fetchone()
+    assert row is not None
+    record = row_to_memory(row)
+    await event_hub.broadcast({"type": "memory.updated", "memory": record.model_dump()})
+    return record
+
+
+@app.delete("/api/v1/memories/{memory_id}", status_code=204)
+async def delete_memory(memory_id: str) -> Response:
+    with connect_db() as connection:
+        cursor = connection.execute("DELETE FROM personal_memories WHERE id = ?", (memory_id,))
+    if cursor.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Preference not found.")
+    await event_hub.broadcast({"type": "memory.deleted", "id": memory_id})
+    return Response(status_code=204)
 
 
 @app.get("/api/v1/projects/{project_id}", response_model=ProjectRecord)

@@ -135,6 +135,43 @@ def test_projects_can_be_created_listed_and_archived(tmp_path, monkeypatch):
     assert missing.status_code == 404
 
 
+def test_personal_memories_can_be_created_listed_updated_and_deleted(tmp_path, monkeypatch):
+    memory_id = "local-pref-001"
+    with make_client(tmp_path, monkeypatch) as client:
+        created = client.post("/api/v1/memories", json={"id": memory_id, "text": "  Keep updates concise.  "})
+        listed = client.get("/api/v1/memories")
+        retried = client.post("/api/v1/memories", json={"id": memory_id, "text": "Keep updates concise."})
+        conflict = client.post("/api/v1/memories", json={"id": memory_id, "text": "Use long reports."})
+        updated = client.patch(f"/api/v1/memories/{memory_id}", json={"text": "  Use short project updates.  "})
+        deleted = client.delete(f"/api/v1/memories/{memory_id}")
+        listed_after_delete = client.get("/api/v1/memories")
+        missing = client.delete(f"/api/v1/memories/{memory_id}")
+
+    assert created.status_code == 201
+    assert created.json()["text"] == "Keep updates concise."
+    assert created.json()["created_at"] == created.json()["updated_at"]
+    assert listed.json()[0]["id"] == memory_id
+    assert retried.status_code == 201
+    assert retried.json()["id"] == memory_id
+    assert conflict.status_code == 409
+    assert updated.status_code == 200
+    assert updated.json()["text"] == "Use short project updates."
+    assert updated.json()["updated_at"] >= updated.json()["created_at"]
+    assert deleted.status_code == 204
+    assert listed_after_delete.json() == []
+    assert missing.status_code == 404
+
+
+def test_personal_memory_rejects_blank_and_oversized_preferences(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch) as client:
+        blank = client.post("/api/v1/memories", json={"text": "   "})
+        oversized = client.post("/api/v1/memories", json={"text": "x" * 2001})
+
+    assert blank.status_code == 422
+    assert blank.json()["detail"] == "Preference must contain text."
+    assert oversized.status_code == 422
+
+
 def test_project_name_must_contain_text(tmp_path, monkeypatch):
     with make_client(tmp_path, monkeypatch) as client:
         blank = client.post("/api/v1/projects", json={"name": "   "})
