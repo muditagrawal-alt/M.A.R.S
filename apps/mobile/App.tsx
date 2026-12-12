@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import {
   Alert,
   KeyboardAvoidingView,
@@ -15,6 +15,8 @@ import { StatusBar } from 'expo-status-bar'
 import * as SecureStore from 'expo-secure-store'
 import * as DocumentPicker from 'expo-document-picker'
 import * as ImagePicker from 'expo-image-picker'
+import * as Speech from 'expo-speech'
+import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from 'expo-speech-recognition'
 
 type Task = {
   id: string
@@ -26,6 +28,9 @@ type Task = {
 }
 
 type Memory = { id: string; text: string; created_at: string; updated_at: string }
+type VoiceMessage = { id: string; role: 'user' | 'assistant'; text: string; provider?: string; model?: string }
+type VoiceLocale = 'en-IN' | 'hi-IN' | 'en-US'
+type VoiceGeneration = { provider: string; model: string; text: string; created_at: string }
 type PendingAttachment = { uri: string; name: string; mimeType: string; size?: number }
 type SavedAttachment = { id: string; task_id: string; filename: string; media_type: string; size_bytes: number; sha256: string; created_at: string }
 
@@ -149,6 +154,39 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false)
   const [message, setMessage] = useState('')
   const [lastUpdated, setLastUpdated] = useState('')
+  const [voiceDraft, setVoiceDraft] = useState('')
+  const [voiceMessages, setVoiceMessages] = useState<VoiceMessage[]>([])
+  const [voiceBusy, setVoiceBusy] = useState(false)
+  const [recognizing, setRecognizing] = useState(false)
+  const [voiceStatus, setVoiceStatus] = useState('')
+  const [voiceLocale, setVoiceLocale] = useState<VoiceLocale>('en-IN')
+  const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null)
+  const recognitionLocaleRef = useRef(voiceLocale)
+
+  useSpeechRecognitionEvent('start', () => {
+    setRecognizing(true)
+    setVoiceStatus('Listening on this device…')
+  })
+  useSpeechRecognitionEvent('end', () => setRecognizing(false))
+  useSpeechRecognitionEvent('result', (event) => {
+    const transcript = event.results[0]?.transcript?.trim()
+    if (!transcript) return
+    setVoiceDraft(transcript)
+    if (event.isFinal) setVoiceStatus('Transcript ready. Review it, then tap Send to MARS.')
+  })
+  useSpeechRecognitionEvent('error', (event) => {
+    setRecognizing(false)
+    if (event.error !== 'aborted') setVoiceStatus(event.message || 'On-device speech recognition could not start.')
+  })
+
+  useEffect(() => {
+    recognitionLocaleRef.current = voiceLocale
+  }, [voiceLocale])
+
+  useEffect(() => () => {
+    ExpoSpeechRecognitionModule.abort()
+    void Speech.stop()
+  }, [])
 
   useEffect(() => {
     let active = true
@@ -218,6 +256,11 @@ export default function App() {
       setUrlDraft(cleanUrl)
       setToken(nextToken)
       setTokenDraft('')
+      if (hostChanged) {
+        setVoiceMessages([])
+        setVoiceDraft('')
+        setVoiceStatus('')
+      }
       if (hostChanged && (attachmentTaskId || attachments.length)) {
         setAttachments([])
         setAttachmentTaskId(null)
@@ -245,6 +288,10 @@ export default function App() {
               setTokenDraft('')
               setTasks([])
               setMemories([])
+              setVoiceMessages([])
+              setVoiceDraft('')
+              setVoiceStatus('')
+              void Speech.stop()
               setAttachments([])
               setAttachmentTaskId(null)
               setConnectionState('setup')
@@ -404,6 +451,92 @@ export default function App() {
     }
   }
 
+  const startSpeechCapture = async () => {
+    setVoiceStatus('')
+    if (Platform.OS === 'web') {
+      setVoiceStatus('On-device dictation is available in the iOS or Android app. Type your message in this preview.')
+      return
+    }
+    if (!ExpoSpeechRecognitionModule.isRecognitionAvailable()) {
+      setVoiceStatus('On-device speech recognition is unavailable for this language on this device.')
+      return
+    }
+    try {
+      const permission = await ExpoSpeechRecognitionModule.requestMicrophonePermissionsAsync()
+      if (!permission.granted) {
+        setVoiceStatus('Allow microphone access in device settings to dictate a message.')
+        return
+      }
+      setVoiceDraft('')
+      ExpoSpeechRecognitionModule.start({
+        lang: recognitionLocaleRef.current,
+        interimResults: true,
+        continuous: false,
+        requiresOnDeviceRecognition: true,
+      })
+    } catch {
+      setVoiceStatus('On-device speech recognition could not start. You can type your message instead.')
+    }
+  }
+
+  const stopSpeechCapture = () => {
+    ExpoSpeechRecognitionModule.stop()
+  }
+
+  const sendVoiceMessage = async () => {
+    const text = voiceDraft.trim()
+    if (!text || !baseUrl || !token || voiceBusy || recognizing) return
+    setVoiceBusy(true)
+    setVoiceStatus('Sending your submitted message…')
+    try {
+      const recentMessages = voiceMessages.slice(-8).map((entry) => {
+        const label = entry.role === 'assistant' ? 'M.A.R.S' : 'User'
+        return `${label}: ${entry.text.slice(0, 1000)}`
+      })
+      const prompt = [
+        'You are M.A.R.S, a helpful personal AI assistant. Reply naturally and concisely. You have no tools in this conversation. Never claim that you performed an external action, changed a file, or executed a task. Explain when a request needs a capability that is not connected.',
+        recentMessages.length ? `Recent conversation:\n${recentMessages.join('\n')}` : '',
+        `Current user message:\n${text.slice(0, 3000)}`,
+      ].filter(Boolean).join('\n\n')
+      const response = await apiRequest<VoiceGeneration>(baseUrl, token, '/api/v1/models/generate', {
+        method: 'POST',
+        body: JSON.stringify({ prompt, max_output_tokens: 512, purpose: 'voice' }),
+      })
+      const userMessage: VoiceMessage = { id: `user-${Date.now()}`, role: 'user', text }
+      const assistantMessage: VoiceMessage = {
+        id: `assistant-${Date.now()}`,
+        role: 'assistant',
+        text: response.text,
+        provider: response.provider,
+        model: response.model,
+      }
+      setVoiceMessages((current) => [...current, userMessage, assistantMessage].slice(-100))
+      setVoiceDraft('')
+      setVoiceStatus(`Answered by ${response.provider} · ${response.model}`)
+    } catch (error) {
+      setVoiceStatus(error instanceof Error ? error.message : 'MARS could not answer. Check the host and model provider status.')
+    } finally {
+      setVoiceBusy(false)
+    }
+  }
+
+  const readVoiceMessage = (entry: VoiceMessage) => {
+    if (speakingMessageId === entry.id) {
+      void Speech.stop()
+      setSpeakingMessageId(null)
+      return
+    }
+    void Speech.stop().then(() => {
+      setSpeakingMessageId(entry.id)
+      Speech.speak(entry.text, {
+        language: voiceLocale,
+        onDone: () => setSpeakingMessageId(null),
+        onStopped: () => setSpeakingMessageId(null),
+        onError: () => setSpeakingMessageId(null),
+      })
+    })
+  }
+
   const connected = connectionState === 'connected'
 
   return (
@@ -461,6 +594,41 @@ export default function App() {
               <Pressable accessibilityRole="button" disabled={busy} onPress={() => void saveConnection()} style={[styles.primaryButton, busy && styles.disabledButton]}><Text style={styles.primaryButtonText}>Save connection</Text></Pressable>
               {token ? <Pressable accessibilityRole="button" disabled={busy} onPress={forgetConnection} style={[styles.secondaryButton, busy && styles.disabledButton]}><Text style={styles.secondaryButtonText}>Forget</Text></Pressable> : null}
             </View>
+          </View>
+
+          <View style={styles.sectionHeading}>
+            <View><Text style={styles.sectionTitle}>Voice & text</Text><Text style={styles.sectionSubtitle}>On-device dictation with explicit-submit replies</Text></View>
+            {voiceMessages.length ? <Pressable accessibilityRole="button" disabled={voiceBusy} onPress={() => { setVoiceMessages([]); setVoiceStatus('Local conversation history cleared.') }} style={styles.refreshButton}><Text style={styles.refreshButtonText}>Clear</Text></Pressable> : null}
+          </View>
+          <View style={styles.card}>
+            <Text style={styles.fieldLabel}>Dictation language</Text>
+            <View style={styles.voiceLanguages}>{([
+              ['en-IN', 'English · India'],
+              ['hi-IN', 'हिंदी'],
+              ['en-US', 'English · US'],
+            ] as const).map(([locale, label]) => <Pressable accessibilityRole="button" accessibilityState={{ selected: voiceLocale === locale }} key={locale} onPress={() => setVoiceLocale(locale)} style={[styles.voiceLanguage, voiceLocale === locale && styles.voiceLanguageSelected]}><Text style={[styles.voiceLanguageText, voiceLocale === locale && styles.voiceLanguageTextSelected]}>{label}</Text></Pressable>)}</View>
+            <TextInput
+              accessibilityLabel="Message MARS"
+              editable={!voiceBusy && !recognizing}
+              maxLength={3000}
+              multiline
+              onChangeText={setVoiceDraft}
+              placeholder="Type a message or dictate it…"
+              placeholderTextColor="#81877d"
+              style={[styles.input, styles.voiceInput]}
+              value={voiceDraft}
+            />
+            <View style={styles.voiceActions}>
+              <Pressable accessibilityRole="button" disabled={voiceBusy} onPress={() => recognizing ? stopSpeechCapture() : void startSpeechCapture()} style={[styles.voiceMicButton, voiceBusy && styles.disabledButton]}><Text style={styles.voiceMicButtonText}>{recognizing ? 'Stop dictation' : 'Dictate'}</Text></Pressable>
+              <Pressable accessibilityRole="button" disabled={!voiceDraft.trim() || !connected || voiceBusy || recognizing} onPress={() => void sendVoiceMessage()} style={[styles.primaryButton, styles.voiceSendButton, (!voiceDraft.trim() || !connected || voiceBusy || recognizing) && styles.disabledButton]}><Text style={styles.primaryButtonText}>{voiceBusy ? 'Waiting…' : 'Send to MARS'}</Text></Pressable>
+            </View>
+            <Text style={styles.voicePrivacy}>Speech is transcribed on this device. Only after you tap Send, the message and up to 8 recent chat messages go to Gemini; Groq is used only if its fallback is enabled. Conversation history stays on this device.</Text>
+            {voiceStatus ? <Text accessibilityLiveRegion="polite" style={styles.voiceStatus}>{voiceStatus}</Text> : null}
+            {voiceMessages.map((entry) => <View key={entry.id} style={[styles.voiceBubble, entry.role === 'user' ? styles.voiceBubbleUser : styles.voiceBubbleAssistant]}>
+              <View style={styles.voiceBubbleHeading}><Text style={styles.voiceBubbleRole}>{entry.role === 'assistant' ? `M.A.R.S${entry.provider ? ` · ${entry.provider}` : ''}` : 'YOU'}</Text>{entry.role === 'assistant' ? <Pressable accessibilityRole="button" onPress={() => readVoiceMessage(entry)}><Text style={styles.voiceReadButton}>{speakingMessageId === entry.id ? 'Stop' : 'Read aloud'}</Text></Pressable> : null}</View>
+              <Text style={styles.voiceBubbleText}>{entry.text}</Text>
+            </View>)}
+            {!voiceMessages.length ? <Text style={styles.voiceEmpty}>Your submitted chat history will appear here. Dictated text stays in the draft until you send it.</Text> : null}
           </View>
 
           <View style={styles.sectionHeading}>
@@ -564,6 +732,26 @@ const styles = StyleSheet.create({
   input: { minHeight: 42, borderWidth: 1, borderColor: '#4a5148', borderRadius: 7, paddingHorizontal: 11, marginBottom: 13, backgroundColor: '#222822', color: '#f1f1e9', fontSize: 11 },
   objectiveInput: { minHeight: 72, paddingTop: 11, textAlignVertical: 'top' },
   memoryInput: { minHeight: 58, paddingTop: 10, textAlignVertical: 'top' },
+  voiceLanguages: { flexDirection: 'row', flexWrap: 'wrap', gap: 7, marginBottom: 11 },
+  voiceLanguage: { minHeight: 29, justifyContent: 'center', borderWidth: 1, borderColor: '#4a5148', borderRadius: 16, paddingHorizontal: 10 },
+  voiceLanguageSelected: { borderColor: '#8da17e', backgroundColor: '#344033' },
+  voiceLanguageText: { color: '#aab1a4', fontSize: 8 },
+  voiceLanguageTextSelected: { color: '#d8e2cf', fontWeight: '700' },
+  voiceInput: { minHeight: 84, paddingTop: 11, textAlignVertical: 'top' },
+  voiceActions: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 9 },
+  voiceMicButton: { minHeight: 38, justifyContent: 'center', borderWidth: 1, borderColor: '#65705e', borderRadius: 6, paddingHorizontal: 13 },
+  voiceMicButtonText: { color: '#d5dfcb', fontSize: 9, fontWeight: '700' },
+  voiceSendButton: { flex: 1 },
+  voicePrivacy: { color: '#858d81', fontSize: 8, lineHeight: 13, marginTop: 11, marginBottom: 5 },
+  voiceStatus: { color: '#c9d7bd', fontSize: 9, lineHeight: 14, marginTop: 8 },
+  voiceBubble: { maxWidth: '96%', borderRadius: 9, padding: 11, marginTop: 9 },
+  voiceBubbleUser: { alignSelf: 'flex-end', backgroundColor: '#384338' },
+  voiceBubbleAssistant: { alignSelf: 'flex-start', backgroundColor: '#232923', borderWidth: 1, borderColor: '#3b423a' },
+  voiceBubbleHeading: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 14, marginBottom: 5 },
+  voiceBubbleRole: { color: '#aebb9f', fontSize: 7, fontWeight: '700', letterSpacing: 0.7 },
+  voiceReadButton: { color: '#c6d6b7', fontSize: 8, paddingVertical: 3 },
+  voiceBubbleText: { color: '#e0e4d9', fontSize: 10, lineHeight: 16 },
+  voiceEmpty: { color: '#92998e', fontSize: 9, lineHeight: 14, marginTop: 12 },
   attachmentActions: { flexDirection: 'row', gap: 9, marginBottom: 7 },
   attachmentButton: { minHeight: 32, justifyContent: 'center', borderWidth: 1, borderColor: '#4b5548', borderRadius: 6, paddingHorizontal: 10 },
   attachmentButtonText: { color: '#c7d0be', fontSize: 9, fontWeight: '600' },

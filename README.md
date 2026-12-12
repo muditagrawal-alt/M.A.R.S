@@ -36,7 +36,7 @@ The native app requires the Rust toolchain and the platform build prerequisites 
 
 ## Run the mobile client
 
-Install the mobile dependencies with `npm --prefix apps/mobile install`, then start Expo with `npm run mobile:start`. Use the Expo Go app or a development build to open the project on iOS or Android. The client stores the host URL and remote token with Expo SecureStore, lists tasks, submits requests, cancels queued tasks, manages shared personal preferences, and attaches images or documents to requests. Attachments are limited to five files per request and 15 MB per file, validated by the host, and stored locally on the Mac. They are not sent to a model automatically.
+Install the mobile dependencies with `npm --prefix apps/mobile install`, then start Expo with `npm run mobile:start`. Use a development build on iOS or Android; Expo Go does not include the native speech recognition module. From `apps/mobile`, create and install a local development build with `npx expo run:ios` or `npx expo run:android`. Dictation is configured for on-device recognition and only becomes a provider request after you review the text and tap Send. The client stores the host URL and remote token with Expo SecureStore, lists tasks, submits requests, cancels queued tasks, manages shared personal preferences, supports explicit-submit voice and text conversations, and attaches images or documents to requests. Attachments are limited to five files per request and 15 MB per file, validated by the host, and stored locally on the Mac. They are not sent to a model automatically.
 
 For private remote access, install Tailscale on the Mac and phone and sign both into the same tailnet. Add a long random token to `.env.local`:
 
@@ -46,7 +46,7 @@ MARS_REMOTE_API_TOKEN=your-random-token
 
 Generate the token locally with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. Start the API, then run `tailscale serve 8000` on the Mac. Tailscale Serve prints an HTTPS URL ending in `.ts.net`; enter that URL and the same token in the mobile app. Both devices must be online in the same tailnet. The mobile app requires HTTPS for this remote URL. For a direct Tailscale IPv4 listener instead, also set `MARS_REMOTE_API_HOST` to the Mac's address in `100.64.0.0/10`; that direct endpoint is intended for trusted CLI use, while the mobile client requires the HTTPS Serve URL.
 
-The mobile client currently supports task review, request submission, queued cancellation, shared personal preferences, and file or image attachments. Approval notifications, mobile voice, remote Mac controls, and running-task cancellation need later Plane One and execution-service work.
+The mobile client currently supports task review, request submission, queued cancellation, shared personal preferences, explicit-submit voice and text chat, and file or image attachments. Approval notifications, remote Mac controls, and running-task cancellation need later Plane One and execution-service work.
 
 ## API configuration
 

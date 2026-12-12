@@ -27,6 +27,13 @@
     "plugins": [
       "expo-secure-store",
       [
+        "expo-speech-recognition",
+        {
+          "microphonePermission": "M.A.R.S uses the microphone only when you tap Dictate.",
+          "speechRecognitionPermission": "M.A.R.S uses speech recognition to prepare a draft for you to review."
+        }
+      ],
+      [
         "expo-image-picker",
         {
           "photosPermission": "M.A.R.S uses the photo library only when you choose an image to attach to a request."
