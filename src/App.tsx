@@ -31,7 +31,7 @@ import {
 } from '@phosphor-icons/react'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { cancelMarsTask, createMarsTask, getMarsHealth, getMarsTasks, subscribeToMarsEvents, toUiTask } from './api'
+import { cancelMarsTask, createMarsTask, getMarsHealth, getMarsModelStatus, getMarsTasks, subscribeToMarsEvents, toUiTask, type ApiModelStatus } from './api'
 
 type PageKey = 'overview' | 'activity' | 'workspace' | 'integrations' | 'memory' | 'capabilities'
 type TaskStatus = 'Running' | 'Queued' | 'Complete' | 'Cancelled'
@@ -98,6 +98,7 @@ function App() {
   const [page, setPage] = useState<PageKey>('overview')
   const [tasks, setTasks] = useState(initialTasks)
   const [apiState, setApiState] = useState<'checking' | 'connected' | 'offline'>('checking')
+  const [modelStatus, setModelStatus] = useState<ApiModelStatus | null>(null)
   const [commandText, setCommandText] = useState('')
   const [isListening, setIsListening] = useState(false)
   const [toast, setToast] = useState('')
@@ -154,16 +155,23 @@ function App() {
     const refreshTasks = async () => {
       try {
         await getMarsHealth()
-        const remoteTasks = await getMarsTasks()
+        const [remoteTasks, remoteModelStatus] = await Promise.all([
+          getMarsTasks(),
+          getMarsModelStatus().catch(() => null),
+        ])
         if (!active) return
         setApiState('connected')
         setTasks(remoteTasks.map(toUiTask))
+        setModelStatus(remoteModelStatus)
         if (!eventsStarted) {
           socket = subscribeToMarsEvents(() => { void refreshTasks() })
           eventsStarted = true
         }
       } catch {
-        if (active) setApiState('offline')
+        if (active) {
+          setApiState('offline')
+          setModelStatus(null)
+        }
       }
     }
 
@@ -372,11 +380,12 @@ function App() {
               submitCommand={submitCommand}
               onNavigate={setPage}
               apiState={apiState}
+              modelStatus={modelStatus}
             />
           )}
           {page === 'activity' && <ActivityScreen tasks={tasks} onToast={notify} onCancelTask={cancelQueuedTask} apiState={apiState} />}
           {page === 'workspace' && <WorkspaceScreen onNavigate={setPage} />}
-          {page === 'integrations' && <IntegrationsScreen onToast={notify} />}
+          {page === 'integrations' && <IntegrationsScreen onToast={notify} modelStatus={modelStatus} apiState={apiState} />}
           {page === 'memory' && <MemoryScreen memories={memories} onSave={saveMemory} onRemove={removeMemory} />}
           {page === 'capabilities' && <CapabilitiesScreen onToast={notify} />}
           <footer className="page-footer"><span>{apiState === 'connected' ? 'Local API connected · task execution services are not connected' : 'Local preview data · no services connected'}</span><span>M.A.R.S Experience Plane</span></footer>
@@ -426,6 +435,7 @@ function OverviewScreen({
   submitCommand,
   onNavigate,
   apiState,
+  modelStatus,
 }: {
   tasks: Task[]
   commandText: string
@@ -435,6 +445,7 @@ function OverviewScreen({
   submitCommand: (event: FormEvent<HTMLFormElement>) => void | Promise<void>
   onNavigate: (page: PageKey) => void
   apiState: 'checking' | 'connected' | 'offline'
+  modelStatus: ApiModelStatus | null
 }) {
   const runningTask = tasks.find((task) => task.status === 'Running')
   const completedCount = tasks.filter((task) => task.status === 'Complete').length
@@ -493,7 +504,7 @@ function OverviewScreen({
             <span className="online-label"><i className="online-dot" />Available</span>
           </div>
           <div className="system-list">
-            <div className="system-row"><span><Brain size={16} />Model gateway</span><span className="unavailable-state">Not connected</span></div>
+            <div className="system-row"><span><Brain size={16} />Model gateway</span><span className={modelStatus?.configured ? 'available-state' : 'unavailable-state'}>{modelStatus?.configured ? `${modelStatus.provider} configured` : apiState === 'connected' ? 'Provider not configured' : 'Unavailable'}</span></div>
             <div className="system-row"><span><Globe size={16} />Integrations</span><span className="unavailable-state">0 connected</span></div>
             <div className="system-row"><span><ShieldCheck size={16} />Permission controls</span><span className="available-state">UI preview</span></div>
           </div>
@@ -592,10 +603,22 @@ function WorkspaceScreen({ onNavigate }: { onNavigate: (page: PageKey) => void }
   )
 }
 
-function IntegrationsScreen({ onToast }: { onToast: (message: string) => void }) {
+function IntegrationsScreen({ onToast, modelStatus, apiState }: { onToast: (message: string) => void; modelStatus: ApiModelStatus | null; apiState: 'checking' | 'connected' | 'offline' }) {
   return (
     <div className="screen">
       <PageHeading eyebrow="SYSTEM INTEGRATIONS" title="Connected tools" description="M.A.R.S checks its registered capabilities before planning work. Nothing is connected in this preview." />
+      <section className="provider-panel content-section">
+        <div className="section-heading"><div><h2>Model providers</h2><p>Backend-only credentials and local token allowance</p></div><span className={'status-label' + (modelStatus?.configured ? ' connected' : '')}><i className="status-dot" />{modelStatus?.configured ? 'CONFIGURED' : apiState === 'connected' ? 'NOT CONFIGURED' : 'API UNAVAILABLE'}</span></div>
+        {modelStatus ? <>
+          <div className="provider-summary"><strong>{modelStatus.provider}</strong><span>{modelStatus.model}</span><span>{modelStatus.tokens_today.toLocaleString()} / {modelStatus.daily_token_limit.toLocaleString()} tokens today</span></div>
+          <div className="provider-usage" role="progressbar" aria-label="Today's model token allowance" aria-valuemin={0} aria-valuemax={modelStatus.daily_token_limit} aria-valuenow={modelStatus.tokens_today}><span style={{ width: `${Math.min(100, modelStatus.daily_token_limit ? modelStatus.tokens_today / modelStatus.daily_token_limit * 100 : 0)}%` }} /></div>
+          <div className="provider-list">{modelStatus.providers.map((provider) => {
+            const active = provider.configured && provider.enabled
+            const state = !provider.configured ? 'Not configured' : active ? provider.role === 'primary' ? 'Enabled · primary' : 'Enabled fallback' : 'Configured · disabled'
+            return <div className="provider-row" key={provider.provider}><div><strong>{provider.provider}</strong><span>{provider.model}</span></div><span className={active ? 'available-state' : 'unavailable-state'}>{state}</span></div>
+          })}</div>
+        </> : <div className="provider-unavailable">{apiState === 'connected' ? 'Provider status could not be loaded from the local API.' : 'Start the local API to see configured providers and usage.'}</div>}
+      </section>
       <div className="integration-intro"><div className="integration-intro-icon"><GearSix size={21} /></div><div><strong>One permissioned connection layer.</strong><p>Official APIs and supported connectors will be registered here with their scopes, health, and risk level.</p></div><span className="integration-zero">00 <small>CONNECTED</small></span></div>
       <div className="integration-list">
         {integrationNames.map((name, index) => <article className="integration-row" key={name}>

@@ -9,6 +9,30 @@ export type ApiTask = {
   created_at: string
 }
 
+export type ApiModelProviderStatus = {
+  provider: string
+  model: string
+  role: 'primary' | 'fallback'
+  configured: boolean
+  enabled: boolean
+}
+
+export type ApiModelStatus = {
+  provider: string
+  model: string
+  configured: boolean
+  status: string
+  max_output_tokens: number
+  daily_token_limit: number
+  tokens_today: number
+  tokens_remaining_today: number
+  fallback_enabled: boolean
+  providers: ApiModelProviderStatus[]
+  requests_today: number
+  input_tokens_today: number
+  output_tokens_today: number
+}
+
 const apiBaseUrl = (import.meta.env.VITE_MARS_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '')
 
 function websocketUrl() {
@@ -37,6 +61,10 @@ export function getMarsHealth() {
 
 export function getMarsTasks() {
   return apiFetch<ApiTask[]>('/api/v1/tasks')
+}
+
+export function getMarsModelStatus() {
+  return apiFetch<ApiModelStatus>('/api/v1/models')
 }
 
 export function createMarsTask(objective: string) {

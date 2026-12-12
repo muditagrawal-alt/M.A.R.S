@@ -283,6 +283,19 @@ kbd { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 
 .workspace-note svg { color: #7e8d74; }
 
 /* Integrations */
+.provider-panel { padding: 18px 19px 16px; margin-bottom: 15px; }
+.provider-panel .section-heading h2 { font-size: 12px; }
+.provider-summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 14px; padding: 15px 0 9px; margin-top: 12px; border-top: 1px solid #edede7; color: #85877f; font-size: 9px; }
+.provider-summary strong { color: #4c5048; font-size: 10px; text-transform: capitalize; }
+.provider-summary span:last-child { margin-left: auto; font-variant-numeric: tabular-nums; }
+.provider-usage { height: 4px; overflow: hidden; border-radius: 4px; background: #edeee8; }
+.provider-usage span { display: block; height: 100%; border-radius: inherit; background: #91a87f; transition: width .25s ease; }
+.provider-list { margin-top: 8px; }
+.provider-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 37px; border-top: 1px solid #f0efe9; font-size: 9px; }
+.provider-row > div { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.provider-row strong { color: #55594f; font-size: 9px; text-transform: capitalize; }
+.provider-row > div span { overflow: hidden; color: #96988f; text-overflow: ellipsis; white-space: nowrap; }
+.provider-unavailable { padding: 20px 0 4px; color: #92948b; font-size: 9px; }
 .integration-intro { display: flex; align-items: center; gap: 13px; padding: 17px 19px; border: 1px solid #e4e4dc; border-radius: 8px; background: #f9f9f4; }
 .integration-intro-icon { width: 37px; height: 37px; flex: 0 0 auto; display: grid; place-items: center; border-radius: 5px; background: #ecefe7; color: #737e6d; }
 .integration-intro > div:nth-child(2) { min-width: 0; }
