@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sqlite3
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from jsonschema import Draft202012Validator, ValidationError as JsonSchemaValidationError
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 from mars_api.models import (
@@ -183,7 +185,7 @@ def generate_text(payload: GenerateRequest) -> GenerateResponse:
     request_id = "GEN-" + uuid4().hex[:12].upper()
     created_at = datetime.now(UTC).isoformat()
     try:
-        result = model_gateway.generate(prompt, payload.max_output_tokens)
+        result = model_gateway.generate(prompt, payload.max_output_tokens, payload.response_schema)
     except ModelNotConfiguredError as exc:
         raise HTTPException(
             status_code=503,
@@ -209,11 +211,22 @@ def generate_text(payload: GenerateRequest) -> GenerateResponse:
                 created_at,
             ),
         )
+    structured_data: Any | None = None
+    if payload.response_schema is not None:
+        try:
+            structured_data = json.loads(result.text)
+            Draft202012Validator(payload.response_schema).validate(structured_data)
+        except (json.JSONDecodeError, JsonSchemaValidationError) as exc:
+            raise HTTPException(
+                status_code=502,
+                detail="Structured model output did not match the requested schema.",
+            ) from exc
     return GenerateResponse(
         request_id=request_id,
         provider="gemini",
         model=model_gateway.model,
         text=result.text,
+        structured_data=structured_data,
         usage=result.usage,
         created_at=created_at,
     )

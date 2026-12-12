@@ -45,7 +45,7 @@ def test_model_generation_uses_provider_and_records_token_usage(tmp_path, monkey
         def __init__(self):
             self.calls = []
 
-        def generate(self, prompt, model, max_output_tokens):
+        def generate(self, prompt, model, max_output_tokens, response_schema=None):
             self.calls.append((prompt, model, max_output_tokens))
             return ProviderResult(
                 text="A concise answer.",
@@ -82,7 +82,7 @@ def test_model_generation_uses_provider_and_records_token_usage(tmp_path, monkey
 
 def test_model_generation_rejects_blank_prompt_and_hides_provider_errors(tmp_path, monkeypatch):
     class FailingProvider:
-        def generate(self, prompt, model, max_output_tokens):
+        def generate(self, prompt, model, max_output_tokens, response_schema=None):
             raise RuntimeError("sensitive provider detail")
 
     monkeypatch.setattr(
@@ -118,7 +118,8 @@ def test_gemini_adapter_uses_stateless_interactions_and_reads_usage(monkeypatch)
 
     monkeypatch.setattr(genai, "Client", FakeClient)
 
-    result = GeminiProvider("fake-key").generate("Explain the API.", "test-model", 96)
+    schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
+    result = GeminiProvider("fake-key").generate("Explain the API.", "test-model", 96, schema)
 
     assert result.text == "Generated text."
     assert result.usage == TokenUsage(input_tokens=3, output_tokens=5, total_tokens=8)
@@ -129,8 +130,73 @@ def test_gemini_adapter_uses_stateless_interactions_and_reads_usage(monkeypatch)
             "input": "Explain the API.",
             "generation_config": {"max_output_tokens": 96},
             "store": False,
+            "response_format": {
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": schema,
+            },
         },
     ]
+
+
+def test_structured_generation_validates_provider_output(tmp_path, monkeypatch):
+    class StructuredProvider:
+        def __init__(self):
+            self.text = '{"interaction_type":"action"}'
+            self.schemas = []
+
+        def generate(self, prompt, model, max_output_tokens, response_schema=None):
+            self.schemas.append(response_schema)
+            return ProviderResult(
+                text=self.text,
+                usage=TokenUsage(input_tokens=2, output_tokens=3, total_tokens=5),
+            )
+
+    schema = {
+        "type": "object",
+        "properties": {"interaction_type": {"type": "string", "enum": ["conversation", "action"]}},
+        "required": ["interaction_type"],
+        "additionalProperties": False,
+    }
+    provider = StructuredProvider()
+    monkeypatch.setattr(main, "model_gateway", ModelGateway(api_key="fake-key", provider=provider))
+    with make_client(tmp_path, monkeypatch) as client:
+        valid = client.post(
+            "/api/v1/models/generate",
+            json={"prompt": "Classify this request.", "response_schema": schema},
+        )
+
+    assert valid.status_code == 200
+    assert valid.json()["structured_data"] == {"interaction_type": "action"}
+    assert provider.schemas == [schema]
+
+    provider.text = '{"interaction_type":"unknown"}'
+    with make_client(tmp_path, monkeypatch) as client:
+        invalid = client.post(
+            "/api/v1/models/generate",
+            json={"prompt": "Classify this request.", "response_schema": schema},
+        )
+    assert invalid.status_code == 502
+    assert invalid.json()["detail"] == "Structured model output did not match the requested schema."
+
+
+def test_structured_generation_rejects_invalid_or_remote_schemas(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "model_gateway", ModelGateway(api_key=None))
+    with make_client(tmp_path, monkeypatch) as client:
+        invalid = client.post(
+            "/api/v1/models/generate",
+            json={"prompt": "Classify this request.", "response_schema": {"type": "not-a-schema-type"}},
+        )
+        remote_ref = client.post(
+            "/api/v1/models/generate",
+            json={
+                "prompt": "Classify this request.",
+                "response_schema": {"$ref": "https://example.com/schema.json"},
+            },
+        )
+
+    assert invalid.status_code == 422
+    assert remote_ref.status_code == 422
 
 
 def test_task_create_and_list_persist_in_local_database(tmp_path, monkeypatch):
