@@ -24,7 +24,7 @@ npm run dev
 
 The API binds to `127.0.0.1` and stores preview tasks in `data/mars-experience.sqlite3`. It only saves tasks; the Supervisor and execution services are not connected yet. Keep it on loopback; remote access and authentication belong to a later secured phase.
 
-To use the command-line interface, run `npm run cli -- status`, `npm run cli -- task list`, `npm run cli -- task inspect <task-id>`, or `npm run cli -- task add "Review this project"`.
+To use the command-line interface, run `npm run cli -- status`, `npm run cli -- doctor`, `npm run cli -- task list`, `npm run cli -- task inspect <task-id>`, or `npm run cli -- task add "Review this project"`.
 
 ## Run the native desktop app
 

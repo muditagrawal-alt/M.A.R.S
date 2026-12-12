@@ -40,6 +40,40 @@ def status(ctx: typer.Context) -> None:
     console.print(f"[green]●[/green] {payload['service']} · {payload['status']} · {ctx.obj['api_url']}")
 
 
+@app.command()
+def doctor(ctx: typer.Context) -> None:
+    """Check that the local API and task history are responding."""
+    api_url = ctx.obj["api_url"]
+    checks = Table(title="M.A.R.S doctor")
+    checks.add_column("Check")
+    checks.add_column("State")
+    checks.add_column("Details")
+    failures = 0
+
+    for label, path in (("Local API", "/health"), ("Task history", "/api/v1/tasks?limit=1")):
+        try:
+            response = httpx.get(api_url + path, timeout=5)
+            response.raise_for_status()
+            payload = response.json()
+            if label == "Local API":
+                if not isinstance(payload, dict) or payload.get("status") != "ok":
+                    raise ValueError("Health endpoint did not report ok.")
+                details = f"{payload.get('service', 'API')} · v{payload.get('version', 'unknown')}"
+            else:
+                if not isinstance(payload, list):
+                    raise ValueError("Task endpoint returned an unexpected response.")
+                details = "Task endpoint responded successfully."
+            checks.add_row(label, "[green]PASS[/green]", details)
+        except (httpx.HTTPError, ValueError) as exc:
+            failures += 1
+            details = str(exc) or "Unexpected response."
+            checks.add_row(label, "[red]FAIL[/red]", details)
+
+    console.print(checks)
+    if failures:
+        raise typer.Exit(code=1)
+
+
 @task_app.command("list")
 def list_tasks(ctx: typer.Context) -> None:
     """List tasks stored by the local API."""

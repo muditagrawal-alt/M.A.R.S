@@ -25,6 +25,39 @@ def test_status_calls_local_health_endpoint(monkeypatch):
     assert calls == [("GET", "http://127.0.0.1:8000/health")]
 
 
+def test_doctor_passes_when_api_and_task_history_are_available(monkeypatch):
+    calls = []
+
+    def fake_get(url, **kwargs):
+        calls.append(url)
+        payload = {"status": "ok", "service": "mars-local-api", "version": "0.1.0"} if url.endswith("/health") else []
+        return response("GET", url, payload)
+
+    monkeypatch.setattr(main.httpx, "get", fake_get)
+    result = runner.invoke(main.app, ["doctor"])
+
+    assert result.exit_code == 0
+    assert "PASS" in result.stdout
+    assert "mars-local-api" in result.stdout
+    assert calls == [
+        "http://127.0.0.1:8000/health",
+        "http://127.0.0.1:8000/api/v1/tasks?limit=1",
+    ]
+
+
+def test_doctor_fails_when_local_api_is_unavailable(monkeypatch):
+    def unavailable(url, **kwargs):
+        request = httpx.Request("GET", url)
+        raise httpx.ConnectError("connection refused", request=request)
+
+    monkeypatch.setattr(main.httpx, "get", unavailable)
+    result = runner.invoke(main.app, ["doctor"])
+
+    assert result.exit_code == 1
+    assert "FAIL" in result.stdout
+    assert "Local API" in result.stdout
+
+
 def test_task_add_posts_objective_to_local_api(monkeypatch):
     calls = []
 
