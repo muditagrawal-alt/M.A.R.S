@@ -33,10 +33,20 @@ export type ApiModelStatus = {
   output_tokens_today: number
 }
 
-const apiBaseUrl = (import.meta.env.VITE_MARS_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '')
+export type ApiGeneration = {
+  request_id: string
+  provider: string
+  model: string
+  text: string
+  usage: { input_tokens: number; output_tokens: number; total_tokens: number }
+  usage_estimated: boolean
+  created_at: string
+}
+
+const apiBaseUrl = (import.meta.env?.VITE_MARS_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '')
 
 function websocketUrl() {
-  const configured = import.meta.env.VITE_MARS_WS_URL
+  const configured = import.meta.env?.VITE_MARS_WS_URL
   if (configured) return configured
   const url = new URL(apiBaseUrl)
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
@@ -65,6 +75,25 @@ export function getMarsTasks() {
 
 export function getMarsModelStatus() {
   return apiFetch<ApiModelStatus>('/api/v1/models')
+}
+
+export function generateMarsResponse(
+  message: string,
+  history: Array<{ role: 'user' | 'assistant'; text: string }>,
+) {
+  const recentTurns = history.slice(-8).map((turn) => {
+    const label = turn.role === 'assistant' ? 'M.A.R.S' : 'User'
+    return `${label}: ${turn.text.slice(0, 1000)}`
+  })
+  const prompt = [
+    'You are M.A.R.S, a helpful personal AI assistant. Reply naturally and concisely. You have no tools in this conversation. Never claim that you performed an external action, changed a file, or executed a task. Explain when a request needs a capability that is not connected.',
+    recentTurns.length ? `Recent conversation:\n${recentTurns.join('\n')}` : '',
+    `Current user message:\n${message.slice(0, 3000)}`,
+  ].filter(Boolean).join('\n\n')
+  return apiFetch<ApiGeneration>('/api/v1/models/generate', {
+    method: 'POST',
+    body: JSON.stringify({ prompt, max_output_tokens: 512 }),
+  })
 }
 
 export function createMarsTask(objective: string) {

@@ -345,10 +345,16 @@ kbd { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 
 .voice-draft textarea:focus { border-color: #b9c3ae; box-shadow: 0 0 0 2px #edf1e9; }
 .voice-draft textarea::placeholder { color: #a2a49a; }
 .voice-draft button:disabled { cursor: not-allowed; opacity: .5; }
+.voice-draft-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .voice-draft button, .voice-history-actions button:first-child { display: inline-flex; align-items: center; gap: 6px; border: 0; padding: 6px 0 0; background: transparent; color: #64725d; font-size: 9px; font-weight: 600; cursor: pointer; }
+.voice-draft-actions .secondary-draft-action { color: #92948b; font-weight: 500; }
 .voice-local-note { display: flex; align-items: flex-start; gap: 7px; margin: 14px 0 0; color: #92958c; font-size: 8px; line-height: 1.5; }
 .voice-local-note svg { flex: 0 0 auto; color: #85937a; }
 .voice-history .section-heading { align-items: center; padding-bottom: 10px; border-bottom: 1px solid #edede7; }
+.voice-history-toolbar { display: flex; align-items: center; gap: 12px; }
+.voice-history-toolbar .text-link { white-space: nowrap; }
+.voice-history-item.assistant-message { padding-left: 10px; border-left: 2px solid #dfe6d9; }
+.voice-draft-actions button:disabled { cursor: not-allowed; opacity: .5; }
 .voice-history-list { max-height: 470px; overflow: auto; }
 .voice-history-item { padding: 13px 0 11px; border-bottom: 1px solid #f0efe9; }
 .voice-history-meta { display: flex; justify-content: space-between; gap: 12px; color: #9b9d94; font-size: 7px; letter-spacing: .07em; }
