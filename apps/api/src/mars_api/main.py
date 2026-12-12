@@ -64,6 +64,14 @@ class MemoryUpdate(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
 
 
+class ProjectMemoryCreate(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+
+
+class ProjectMemoryUpdate(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+
+
 class ProjectRecord(BaseModel):
     id: str
     name: str
@@ -74,6 +82,14 @@ class ProjectRecord(BaseModel):
 
 class MemoryRecord(BaseModel):
     id: str
+    text: str
+    created_at: str
+    updated_at: str
+
+
+class ProjectMemoryRecord(BaseModel):
+    id: str
+    project_id: str
     text: str
     created_at: str
     updated_at: str
@@ -130,6 +146,7 @@ class TaskLogStatus(BaseModel):
 MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024
 MAX_ATTACHMENTS_PER_TASK = 5
 MAX_PROJECT_FILES = 50
+MAX_PROJECT_MEMORIES = 200
 ALLOWED_ATTACHMENT_TYPES = {
     ".csv": {"text/csv", "application/csv", "text/plain", "application/octet-stream"},
     ".docx": {"application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/octet-stream"},
@@ -239,6 +256,18 @@ def initialize_db() -> None:
         )
         connection.execute(
             """
+            CREATE TABLE IF NOT EXISTS project_memories (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                text TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+            )
+            """
+        )
+        connection.execute(
+            """
             CREATE TABLE IF NOT EXISTS task_attachments (
                 id TEXT PRIMARY KEY,
                 task_id TEXT NOT NULL,
@@ -279,6 +308,10 @@ def row_to_project(row: sqlite3.Row) -> ProjectRecord:
 
 def row_to_memory(row: sqlite3.Row) -> MemoryRecord:
     return MemoryRecord(**dict(row))
+
+
+def row_to_project_memory(row: sqlite3.Row) -> ProjectMemoryRecord:
+    return ProjectMemoryRecord(**dict(row))
 
 
 def row_to_attachment(row: sqlite3.Row) -> TaskAttachmentRecord:
@@ -742,6 +775,88 @@ def archive_project(project_id: str) -> ProjectRecord:
     if row is None:
         raise HTTPException(status_code=404, detail="Project not found.")
     return row_to_project(row)
+
+
+@app.get("/api/v1/projects/{project_id}/memories", response_model=list[ProjectMemoryRecord])
+def list_project_memories(project_id: str, limit: int = 200) -> list[ProjectMemoryRecord]:
+    bounded_limit = max(1, min(limit, MAX_PROJECT_MEMORIES))
+    with connect_db() as connection:
+        project = connection.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        rows = connection.execute(
+            "SELECT id, project_id, text, created_at, updated_at FROM project_memories WHERE project_id = ? ORDER BY updated_at DESC LIMIT ?",
+            (project_id, bounded_limit),
+        ).fetchall()
+    return [row_to_project_memory(row) for row in rows]
+
+
+@app.post("/api/v1/projects/{project_id}/memories", response_model=ProjectMemoryRecord, status_code=201)
+async def create_project_memory(project_id: str, payload: ProjectMemoryCreate) -> ProjectMemoryRecord:
+    text = payload.text.strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="Project memory must contain text.")
+    memory_id = "PMEM-" + uuid4().hex[:12].upper()
+    now = datetime.now(UTC).isoformat()
+    with connect_db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        project = connection.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        count = connection.execute(
+            "SELECT COUNT(*) AS count FROM project_memories WHERE project_id = ?", (project_id,)
+        ).fetchone()["count"]
+        if count >= MAX_PROJECT_MEMORIES:
+            raise HTTPException(status_code=409, detail="A project can store at most 200 memories.")
+        connection.execute(
+            "INSERT INTO project_memories (id, project_id, text, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            (memory_id, project_id, text, now, now),
+        )
+        row = connection.execute(
+            "SELECT id, project_id, text, created_at, updated_at FROM project_memories WHERE id = ?",
+            (memory_id,),
+        ).fetchone()
+    assert row is not None
+    record = row_to_project_memory(row)
+    await event_hub.broadcast({"type": "project.memory.created", "memory": record.model_dump()})
+    return record
+
+
+@app.patch("/api/v1/projects/{project_id}/memories/{memory_id}", response_model=ProjectMemoryRecord)
+async def update_project_memory(
+    project_id: str, memory_id: str, payload: ProjectMemoryUpdate
+) -> ProjectMemoryRecord:
+    text = payload.text.strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="Project memory must contain text.")
+    updated_at = datetime.now(UTC).isoformat()
+    with connect_db() as connection:
+        cursor = connection.execute(
+            "UPDATE project_memories SET text = ?, updated_at = ? WHERE project_id = ? AND id = ?",
+            (text, updated_at, project_id, memory_id),
+        )
+        if cursor.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Project memory not found.")
+        row = connection.execute(
+            "SELECT id, project_id, text, created_at, updated_at FROM project_memories WHERE project_id = ? AND id = ?",
+            (project_id, memory_id),
+        ).fetchone()
+    assert row is not None
+    record = row_to_project_memory(row)
+    await event_hub.broadcast({"type": "project.memory.updated", "memory": record.model_dump()})
+    return record
+
+
+@app.delete("/api/v1/projects/{project_id}/memories/{memory_id}", status_code=204)
+async def delete_project_memory(project_id: str, memory_id: str) -> Response:
+    with connect_db() as connection:
+        cursor = connection.execute(
+            "DELETE FROM project_memories WHERE project_id = ? AND id = ?", (project_id, memory_id)
+        )
+    if cursor.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Project memory not found.")
+    await event_hub.broadcast({"type": "project.memory.deleted", "project_id": project_id, "id": memory_id})
+    return Response(status_code=204)
 
 
 @app.get("/api/v1/projects/{project_id}/files", response_model=list[ProjectFileRecord])

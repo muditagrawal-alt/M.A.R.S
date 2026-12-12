@@ -49,6 +49,7 @@ export type ApiTaskLog = { id: string; title: string; status: string; detail: st
 export type ApiTaskLogStatus = { message: string; items: ApiTaskLog[] }
 export type ApiProject = { id: string; name: string; description: string; status: 'active' | 'archived'; created_at: string }
 export type ApiProjectFile = { id: string; project_id: string; filename: string; media_type: string; size_bytes: number; sha256: string; created_at: string }
+export type ApiProjectMemory = { id: string; project_id: string; text: string; created_at: string; updated_at: string }
 export type ApiMemory = { id: string; text: string; created_at: string; updated_at: string }
 
 const apiBaseUrl = (import.meta.env?.VITE_MARS_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '')
@@ -119,6 +120,30 @@ export function archiveMarsProject(projectId: string) {
 
 export function getMarsProjectFiles(projectId: string) {
   return apiFetch<ApiProjectFile[]>(`/api/v1/projects/${encodeURIComponent(projectId)}/files?limit=50`)
+}
+
+export function getMarsProjectMemories(projectId: string) {
+  return apiFetch<ApiProjectMemory[]>(`/api/v1/projects/${encodeURIComponent(projectId)}/memories?limit=200`)
+}
+
+export function createMarsProjectMemory(projectId: string, text: string) {
+  return apiFetch<ApiProjectMemory>(`/api/v1/projects/${encodeURIComponent(projectId)}/memories`, {
+    method: 'POST',
+    body: JSON.stringify({ text }),
+  })
+}
+
+export function updateMarsProjectMemory(projectId: string, memoryId: string, text: string) {
+  return apiFetch<ApiProjectMemory>(`/api/v1/projects/${encodeURIComponent(projectId)}/memories/${encodeURIComponent(memoryId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ text }),
+  })
+}
+
+export function deleteMarsProjectMemory(projectId: string, memoryId: string) {
+  return apiFetch<void>(`/api/v1/projects/${encodeURIComponent(projectId)}/memories/${encodeURIComponent(memoryId)}`, {
+    method: 'DELETE',
+  })
 }
 
 export async function uploadMarsProjectFile(projectId: string, file: File) {
@@ -227,13 +252,14 @@ export function toUiTask(task: ApiTask): UiTask {
   return { ...task, status, time }
 }
 
-export function subscribeToMarsEvents(onTaskEvent: () => void) {
+export function subscribeToMarsEvents(onTaskEvent: () => void, onProjectMemoryEvent?: () => void) {
   try {
     const socket = new WebSocket(websocketUrl())
     socket.addEventListener('message', (event) => {
       try {
         const payload = JSON.parse(String(event.data)) as { type?: string }
         if (payload.type?.startsWith('task.')) onTaskEvent()
+        if (payload.type?.startsWith('project.memory.')) onProjectMemoryEvent?.()
       } catch {
         // Ignore malformed events; task data is reloaded from the API.
       }
