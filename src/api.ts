@@ -192,7 +192,7 @@ export function generateMarsResponse(
   ].filter(Boolean).join('\n\n')
   return apiFetch<ApiGeneration>('/api/v1/models/generate', {
     method: 'POST',
-    body: JSON.stringify({ prompt, max_output_tokens: 512 }),
+    body: JSON.stringify({ prompt, max_output_tokens: 512, purpose: 'voice' }),
   })
 }
 

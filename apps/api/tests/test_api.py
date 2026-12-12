@@ -404,6 +404,112 @@ def test_model_generation_uses_provider_and_records_token_usage(tmp_path, monkey
     assert "response" not in usage_columns
 
 
+def test_voice_generation_uses_gemini_even_when_nvidia_is_general_primary(tmp_path, monkeypatch):
+    class FakeProvider:
+        def __init__(self, text):
+            self.text = text
+            self.calls = []
+
+        def generate(self, prompt, model, max_output_tokens, response_schema=None):
+            self.calls.append((prompt, model, max_output_tokens))
+            return ProviderResult(text=self.text, usage=TokenUsage(total_tokens=4))
+
+    nvidia = FakeProvider("NVIDIA response")
+    gemini = FakeProvider("Gemini response")
+    monkeypatch.setattr(
+        main,
+        "model_gateway",
+        ModelGateway(
+            api_key=None,
+            model="nvidia-model",
+            provider=nvidia,
+            primary_provider_name="nvidia",
+            nvidia_model="nvidia-model",
+            gemini_model="gemini-model",
+            gemini_provider=gemini,
+        ),
+    )
+
+    with make_client(tmp_path, monkeypatch) as client:
+        response = client.post(
+            "/api/v1/models/generate",
+            json={"prompt": "A message the user submitted.", "purpose": "voice"},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["provider"] == "gemini"
+    assert response.json()["text"] == "Gemini response"
+    assert gemini.calls == [("A message the user submitted.", "gemini-model", 1024)]
+    assert nvidia.calls == []
+
+
+def test_voice_generation_requires_gemini_or_enabled_groq(tmp_path, monkeypatch):
+    class ForbiddenProvider:
+        def generate(self, prompt, model, max_output_tokens, response_schema=None):
+            raise AssertionError("NVIDIA must not receive explicit Voice Centre prompts.")
+
+    monkeypatch.setattr(
+        main,
+        "model_gateway",
+        ModelGateway(
+            api_key=None,
+            provider=ForbiddenProvider(),
+            primary_provider_name="nvidia",
+            gemini_provider=None,
+            nvidia_model="nvidia-model",
+            gemini_configured=False,
+        ),
+    )
+
+    with make_client(tmp_path, monkeypatch) as client:
+        response = client.post(
+            "/api/v1/models/generate",
+            json={"prompt": "A message the user submitted.", "purpose": "voice"},
+        )
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == "No approved Voice Centre provider is enabled. Configure Gemini or enable the Groq fallback."
+
+
+def test_voice_generation_can_use_an_enabled_groq_fallback(tmp_path, monkeypatch):
+    class FakeProvider:
+        def __init__(self, text):
+            self.text = text
+            self.calls = []
+
+        def generate(self, prompt, model, max_output_tokens, response_schema=None):
+            self.calls.append((prompt, model, max_output_tokens))
+            return ProviderResult(text=self.text, usage=TokenUsage(total_tokens=4))
+
+    nvidia = FakeProvider("NVIDIA response")
+    groq = FakeProvider("Groq response")
+    monkeypatch.setattr(
+        main,
+        "model_gateway",
+        ModelGateway(
+            api_key=None,
+            provider=nvidia,
+            primary_provider_name="nvidia",
+            fallback_provider=groq,
+            fallback_model="groq-model",
+            fallback_enabled=True,
+            gemini_provider=None,
+        ),
+    )
+
+    with make_client(tmp_path, monkeypatch) as client:
+        response = client.post(
+            "/api/v1/models/generate",
+            json={"prompt": "A message the user submitted.", "purpose": "voice"},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["provider"] == "groq"
+    assert response.json()["text"] == "Groq response"
+    assert groq.calls == [("A message the user submitted.", "groq-model", 1024)]
+    assert nvidia.calls == []
+
+
 def test_model_generation_rejects_blank_prompt_and_hides_provider_errors(tmp_path, monkeypatch):
     class FailingProvider:
         def generate(self, prompt, model, max_output_tokens, response_schema=None):

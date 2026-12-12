@@ -500,7 +500,12 @@ def generate_text(payload: GenerateRequest) -> GenerateResponse:
         raise HTTPException(status_code=422, detail="Prompt must contain text.")
     request_id = "GEN-" + uuid4().hex[:12].upper()
     created_at = datetime.now(UTC).isoformat()
-    if not model_gateway.configured:
+    if payload.purpose == "voice" and not model_gateway.voice_configured:
+        raise HTTPException(
+            status_code=503,
+            detail="No approved Voice Centre provider is enabled. Configure Gemini or enable the Groq fallback.",
+        )
+    if payload.purpose == "general" and not model_gateway.configured:
         raise HTTPException(
             status_code=503,
             detail="No enabled model provider is configured. Configure Gemini or NVIDIA, or enable a backend fallback.",
@@ -523,11 +528,16 @@ def generate_text(payload: GenerateRequest) -> GenerateResponse:
             )
 
         try:
-            result = model_gateway.generate(prompt, max_output_tokens, payload.response_schema)
+            generate = model_gateway.generate_voice if payload.purpose == "voice" else model_gateway.generate
+            result = generate(prompt, max_output_tokens, payload.response_schema)
         except ModelNotConfiguredError as exc:
             raise HTTPException(
                 status_code=503,
-                detail="No enabled model provider is configured. Configure Gemini or NVIDIA, or enable a backend fallback.",
+                detail=(
+                    "No approved Voice Centre provider is enabled. Configure Gemini or enable the Groq fallback."
+                    if payload.purpose == "voice"
+                    else "No enabled model provider is configured. Configure Gemini or NVIDIA, or enable a backend fallback."
+                ),
             ) from exc
         except ModelProviderError as exc:
             if exc.status_code == 429:

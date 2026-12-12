@@ -15,6 +15,7 @@ class GenerateRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=16_000)
     max_output_tokens: int | None = Field(default=None, ge=1, le=32_768)
     response_schema: dict[str, Any] | None = None
+    purpose: Literal["general", "voice"] = "general"
 
     @field_validator("response_schema")
     @classmethod
@@ -284,6 +285,7 @@ class ModelGateway:
         nvidia_configured: bool | None = None,
         gemini_model: str = "gemini-3.8-flash",
         nvidia_model: str = "meta/llama-3.1-70b-instruct",
+        gemini_provider: ModelProvider | None = None,
     ) -> None:
         self.model = model
         self.max_output_tokens = max(1, min(max_output_tokens, 32_768))
@@ -301,6 +303,11 @@ class ModelGateway:
                 if self.primary_provider_name == "nvidia"
                 else GeminiProvider(api_key)
             )
+        self.gemini_provider = (
+            self.provider
+            if self.primary_provider_name == "gemini"
+            else gemini_provider
+        )
         self.gemini_configured = (
             self.provider is not None and self.primary_provider_name == "gemini"
             if gemini_configured is None
@@ -348,11 +355,22 @@ class ModelGateway:
             nvidia_configured=bool(nvidia_key),
             gemini_model=gemini_model,
             nvidia_model=nvidia_model,
+            gemini_provider=(
+                GeminiProvider(gemini_key)
+                if primary_provider_name == "nvidia" and gemini_key
+                else None
+            ),
         )
 
     @property
     def configured(self) -> bool:
         return self.provider is not None or (self.fallback_enabled and self.fallback_provider is not None)
+
+    @property
+    def voice_configured(self) -> bool:
+        return self.gemini_provider is not None or (
+            self.fallback_enabled and self.fallback_provider is not None
+        )
 
     @property
     def active_provider(self) -> str:
@@ -434,6 +452,46 @@ class ModelGateway:
             )
         except Exception as exc:
             raise ModelProviderError("Model provider request failed.") from exc
+
+    def generate_voice(
+        self,
+        prompt: str,
+        requested_max_output_tokens: int | None = None,
+        response_schema: dict[str, Any] | None = None,
+    ) -> ProviderResult:
+        """Generate an explicit Voice Centre response using only Gemini or Groq."""
+        if self.gemini_provider is None:
+            if self.fallback_enabled and self.fallback_provider is not None:
+                return self._generate_with(
+                    self.fallback_provider,
+                    "groq",
+                    self.fallback_model,
+                    prompt,
+                    requested_max_output_tokens,
+                    response_schema,
+                )
+            raise ModelNotConfiguredError("No approved Voice Centre provider is enabled.")
+
+        try:
+            return self._generate_with(
+                self.gemini_provider,
+                "gemini",
+                self.gemini_model,
+                prompt,
+                requested_max_output_tokens,
+                response_schema,
+            )
+        except ModelProviderError as exc:
+            if not (self.fallback_enabled and self.fallback_provider is not None and exc.retryable):
+                raise
+            return self._generate_with(
+                self.fallback_provider,
+                "groq",
+                self.fallback_model,
+                prompt,
+                requested_max_output_tokens,
+                response_schema,
+            )
 
     def _generate_with(
         self,
