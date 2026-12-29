@@ -24,6 +24,7 @@ import {
   PaperPlaneRight,
   Plus,
   ShieldCheck,
+  ShieldWarning,
   Sparkle,
   SpeakerHigh,
   SquaresFour,
@@ -33,19 +34,66 @@ import {
 } from '@phosphor-icons/react'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { archiveMarsProject, cancelMarsTask, createMarsMemory, createMarsProject, createMarsProjectMemory, createMarsTask, deleteMarsMemory, deleteMarsProjectFile, deleteMarsProjectMemory, downloadMarsProjectFile, generateMarsResponse, getMarsApprovalRequests, getMarsApprovals, getMarsCapabilities, getMarsHealth, getMarsIntegrations, getMarsLogs, getMarsMemories, getMarsModelStatus, getMarsProjectFiles, getMarsProjectMemories, getMarsProjects, getMarsTasks, respondToMarsApproval, subscribeToMarsEvents, toUiTask, updateMarsMemory, updateMarsProjectMemory, uploadMarsProjectFile, type ApiApprovalRequest, type ApiMemory, type ApiModelStatus, type ApiProject, type ApiProjectFile, type ApiProjectMemory, type ApiRegistry } from './api'
+import {
+  archiveMarsProject,
+  cancelMarsTask,
+  checkMarsCapabilityGaps,
+  createMarsMemory,
+  createMarsProject,
+  createMarsProjectMemory,
+  createMarsTask,
+  deleteMarsMemory,
+  deleteMarsProjectFile,
+  deleteMarsProjectMemory,
+  downloadMarsProjectFile,
+  engageMarsEmergencyStop,
+  generateMarsResponse,
+  getMarsApprovalRequests,
+  getMarsApprovals,
+  getMarsAuditEvents,
+  getMarsCapabilityDiscovery,
+  getMarsHealth,
+  getMarsIntegrations,
+  getMarsLogs,
+  getMarsMemories,
+  getMarsModelStatus,
+  getMarsProjectFiles,
+  getMarsProjectMemories,
+  getMarsProjects,
+  getMarsSystemStatus,
+  getMarsTasks,
+  planMarsTask,
+  probeMarsModelProvider,
+  respondToMarsApproval,
+  resumeMarsSystem,
+  subscribeToMarsEvents,
+  toUiTask,
+  updateMarsMemory,
+  updateMarsProjectMemory,
+  uploadMarsProjectFile,
+  type ApiApprovalRequest,
+  type ApiAuditEvent,
+  type ApiCapabilityCatalog,
+  type ApiCapabilityCategory,
+  type ApiCapabilityGapReport,
+  type ApiMemory,
+  type ApiModelProbeResponse,
+  type ApiModelStatus,
+  type ApiProject,
+  type ApiProjectFile,
+  type ApiProjectMemory,
+  type ApiRegistry,
+  type ApiSystemControlState,
+  type ApiTaskPlanDetail,
+  type MarsEventSubscription,
+  type PlanContextOptions,
+  type UiTask,
+} from './api'
+import { TaskInspectorDialog } from './components/TaskInspectorDialog'
 
 type PageKey = 'overview' | 'voice' | 'activity' | 'workspace' | 'integrations' | 'memory' | 'capabilities'
 type TaskStatus = 'Running' | 'Queued' | 'Complete' | 'Cancelled'
-type Task = {
-  id: string
-  title: string
-  detail: string
-  status: TaskStatus
-  agent: string
-  time: string
-  progress?: number
-}
+type Task = UiTask & { progress?: number }
 
 type MemoryEntry = Pick<ApiMemory, 'id' | 'text'> & Partial<Pick<ApiMemory, 'created_at' | 'updated_at'>>
 type ConversationEntry = { id: string; text: string; source: 'voice' | 'text'; createdAt: string; role?: 'user' | 'assistant'; provider?: string; model?: string }
@@ -77,12 +125,20 @@ function App() {
   const [projects, setProjects] = useState<ApiProject[]>([])
   const [apiState, setApiState] = useState<'checking' | 'connected' | 'offline'>('checking')
   const [modelStatus, setModelStatus] = useState<ApiModelStatus | null>(null)
-  const [capabilityRegistry, setCapabilityRegistry] = useState<ApiRegistry | null>(null)
+  const [systemStatus, setSystemStatus] = useState<ApiSystemControlState | null>(null)
+  const [capabilityCatalog, setCapabilityCatalog] = useState<ApiCapabilityCatalog | null>(null)
   const [integrationRegistry, setIntegrationRegistry] = useState<ApiRegistry | null>(null)
   const [approvalRegistry, setApprovalRegistry] = useState<ApiRegistry | null>(null)
   const [approvalRequests, setApprovalRequests] = useState<ApiApprovalRequest[]>([])
+  const [auditEvents, setAuditEvents] = useState<ApiAuditEvent[]>([])
   const [activityLogMessage, setActivityLogMessage] = useState('Task and execution history is unavailable while the local API is offline.')
   const [commandText, setCommandText] = useState('')
+  const [composerProjectId, setComposerProjectId] = useState('')
+  const [isPlanning, setIsPlanning] = useState(false)
+  const [inspectorTask, setInspectorTask] = useState<Task | null>(null)
+  const [inspectorInitialPlan, setInspectorInitialPlan] = useState<ApiTaskPlanDetail | null>(null)
+  const [projectMemoryRevision, setProjectMemoryRevision] = useState(0)
+  const [isRefreshingCapabilities, setIsRefreshingCapabilities] = useState(false)
   const [isListening, setIsListening] = useState(false)
   const [isResponding, setIsResponding] = useState(false)
   const [isSpeaking, setIsSpeaking] = useState(false)
@@ -96,6 +152,7 @@ function App() {
   const [toast, setToast] = useState('')
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchTerm, setSearchTerm] = useState('')
+  const searchDialogRef = useRef<HTMLDialogElement | null>(null)
   const [memories, setMemories] = useState<MemoryEntry[]>(() => {
     try {
       const saved = localStorage.getItem('mars-experience-memory-v1')
@@ -177,10 +234,49 @@ function App() {
         event.preventDefault()
         setSearchOpen((open) => !open)
       }
-      if (event.key === 'Escape') setSearchOpen(false)
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
+  useEffect(() => {
+    const dialog = searchDialogRef.current
+    if (!dialog) return
+    if (searchOpen) {
+      if (!dialog.open) dialog.showModal()
+    } else if (dialog.open) {
+      dialog.close()
+    }
+  }, [searchOpen])
+
+  useEffect(() => {
+    const label = navItems.find((item) => item.id === page)?.label ?? 'Overview'
+    document.title = `${label} | M.A.R.S`
+  }, [page])
+
+  useEffect(() => {
+    const dialog = searchDialogRef.current
+    if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return
+    let pressedOutside = false
+    const isOutside = (event: PointerEvent) => {
+      const rect = dialog.getBoundingClientRect()
+      return (
+        event.clientX < rect.left ||
+        event.clientX > rect.right ||
+        event.clientY < rect.top ||
+        event.clientY > rect.bottom
+      )
+    }
+    const onPointerDown = (event: PointerEvent) => { pressedOutside = isOutside(event) }
+    const onPointerUp = (event: PointerEvent) => {
+      if (pressedOutside && isOutside(event) && dialog.open) dialog.close()
+    }
+    dialog.addEventListener('pointerdown', onPointerDown)
+    dialog.addEventListener('pointerup', onPointerUp)
+    return () => {
+      dialog.removeEventListener('pointerdown', onPointerDown)
+      dialog.removeEventListener('pointerup', onPointerUp)
+    }
   }, [])
 
   useEffect(() => () => {
@@ -192,21 +288,35 @@ function App() {
 
   useEffect(() => {
     let active = true
-    let socket: WebSocket | null = null
+    let socket: MarsEventSubscription | null = null
     let eventsStarted = false
 
-    const refreshTasks = async () => {
+    const refreshAll = async () => {
       try {
         await getMarsHealth()
-        const [remoteTasks, remoteProjects, remoteModelStatus, remoteCapabilities, remoteIntegrations, remoteApprovals, remoteApprovalRequests, recentLogs, remoteMemories] = await Promise.all([
+        const [
+          remoteTasks,
+          remoteProjects,
+          remoteModelStatus,
+          remoteSystemStatus,
+          remoteCapabilityCatalog,
+          remoteIntegrations,
+          remoteApprovals,
+          remoteApprovalRequests,
+          recentLogs,
+          remoteAuditEvents,
+          remoteMemories,
+        ] = await Promise.all([
           getMarsTasks(),
           getMarsProjects().catch(() => null),
           getMarsModelStatus().catch(() => null),
-          getMarsCapabilities().catch(() => null),
+          getMarsSystemStatus().catch(() => null),
+          getMarsCapabilityDiscovery(false).catch(() => null),
           getMarsIntegrations().catch(() => null),
           getMarsApprovals().catch(() => null),
           getMarsApprovalRequests().catch(() => []),
           getMarsLogs(50).catch(() => null),
+          getMarsAuditEvents(50).catch(() => []),
           getMarsMemories().catch(() => null),
         ])
         if (!active) return
@@ -237,17 +347,24 @@ function App() {
         setTasks(remoteTasks.map(toUiTask))
         setProjects(remoteProjects ?? [])
         setModelStatus(remoteModelStatus)
-        setCapabilityRegistry(remoteCapabilities)
+        setSystemStatus(remoteSystemStatus)
+        setCapabilityCatalog(remoteCapabilityCatalog)
         setIntegrationRegistry(remoteIntegrations)
         setApprovalRegistry(remoteApprovals)
         setApprovalRequests(remoteApprovalRequests)
+        setAuditEvents(remoteAuditEvents)
         setActivityLogMessage(recentLogs?.message ?? 'Saved task history is available; tool execution logs are not connected.')
         if (syncedMemories) {
           memoriesRef.current = syncedMemories
           setMemories(syncedMemories)
         }
         if (!eventsStarted) {
-          socket = subscribeToMarsEvents(() => { void refreshTasks() }, undefined, () => { void refreshTasks() })
+          socket = subscribeToMarsEvents(
+            () => { void refreshAll() },
+            () => { setProjectMemoryRevision((value) => value + 1) },
+            () => { void refreshAll() },
+            () => { void refreshAll() },
+          )
           eventsStarted = true
         }
       } catch {
@@ -255,17 +372,19 @@ function App() {
           setApiState('offline')
           setProjects([])
           setModelStatus(null)
-          setCapabilityRegistry(null)
+          setSystemStatus(null)
+          setCapabilityCatalog(null)
           setIntegrationRegistry(null)
           setApprovalRegistry(null)
           setApprovalRequests([])
+          setAuditEvents([])
           setActivityLogMessage('Task and execution history is unavailable while the local API is offline.')
         }
       }
     }
 
-    void refreshTasks()
-    const retryTimer = window.setInterval(() => { void refreshTasks() }, 12000)
+    void refreshAll()
+    const retryTimer = window.setInterval(() => { void refreshAll() }, 12000)
     return () => {
       active = false
       window.clearInterval(retryTimer)
@@ -273,17 +392,47 @@ function App() {
     }
   }, [])
 
-  const submitCommand = async (event: FormEvent<HTMLFormElement>) => {
+  const submitCommand = async (
+    event: FormEvent<HTMLFormElement>,
+    mode: 'save' | 'plan',
+    contextOptions: PlanContextOptions,
+  ) => {
     event.preventDefault()
     const title = commandText.trim()
-    if (!title) return
+    if (!title || isPlanning) return
     if (apiState === 'connected') {
+      if (mode === 'plan') {
+        setIsPlanning(true)
+        try {
+          const detail = await planMarsTask(title, contextOptions)
+          const uiTask = toUiTask(detail.task)
+          setTasks((current) => [uiTask, ...current.filter((item) => item.id !== uiTask.id)])
+          if (detail.approvals_created.length > 0) {
+            setApprovalRequests((current) => [...detail.approvals_created, ...current])
+          }
+          saveConversationEntry(title)
+          setCommandText('')
+          setInspectorInitialPlan(detail)
+          setInspectorTask(uiTask)
+          setPage('activity')
+          notify(`Planned ${detail.nodes.length} steps (${detail.plan.overall_risk_level}). Execution services are not connected yet.`)
+          void getMarsAuditEvents(50).then(setAuditEvents).catch(() => undefined)
+          void getMarsSystemStatus().then(setSystemStatus).catch(() => undefined)
+          void getMarsModelStatus().then(setModelStatus).catch(() => undefined)
+        } catch (error) {
+          notify(error instanceof Error ? error.message : 'The Supervisor could not generate a plan.')
+        } finally {
+          setIsPlanning(false)
+        }
+        return
+      }
       try {
-        const savedTask = await createMarsTask(title)
+        const savedTask = await createMarsTask(title, contextOptions.project_id)
         setTasks((current) => [toUiTask(savedTask), ...current])
         saveConversationEntry(title)
         setCommandText('')
         notify('Request saved locally. Execution services are not connected yet.')
+        void getMarsAuditEvents(50).then(setAuditEvents).catch(() => undefined)
       } catch {
         setApiState('offline')
         notify('The local API could not save this request. It has not been queued.')
@@ -298,12 +447,56 @@ function App() {
         status: 'Queued',
         agent: 'Not assigned',
         time: 'Just now',
+        created_at: new Date().toISOString(),
+        plan_status: 'unplanned',
       }
       setTasks((current) => [nextTask, ...current])
       setCommandText('')
       notify('Request added to the local preview queue.')
     }
     setPage('activity')
+  }
+
+  const refreshCapabilityScan = async () => {
+    if (apiState !== 'connected' || isRefreshingCapabilities) return
+    setIsRefreshingCapabilities(true)
+    try {
+      const catalog = await getMarsCapabilityDiscovery(true)
+      setCapabilityCatalog(catalog)
+      notify(`Host capability scan updated (${catalog.summary.installed ?? 0} installed locally).`)
+    } catch {
+      notify('Could not refresh host capability discovery.')
+    } finally {
+      setIsRefreshingCapabilities(false)
+    }
+  }
+
+  const toggleEmergencyStop = async (stop: boolean, reason = '') => {
+    if (apiState !== 'connected') return
+    try {
+      const updated = stop
+        ? await engageMarsEmergencyStop(reason || 'Paused by user from Control Room.')
+        : await resumeMarsSystem()
+      setSystemStatus(updated)
+      void getMarsAuditEvents(50).then(setAuditEvents).catch(() => undefined)
+      void getMarsCapabilityDiscovery(false).then(setCapabilityCatalog).catch(() => undefined)
+      notify(stop ? 'Emergency stop engaged. Planning and model requests are paused.' : 'M.A.R.S resumed.')
+    } catch {
+      notify('Could not update emergency stop state.')
+    }
+  }
+
+  const handlePlanCreated = (detail: ApiTaskPlanDetail) => {
+    const uiTask = toUiTask(detail.task)
+    setTasks((current) => current.map((item) => item.id === uiTask.id ? uiTask : item))
+    if (detail.approvals_created.length > 0) {
+      setApprovalRequests((current) => [...detail.approvals_created, ...current])
+    }
+    setInspectorTask(uiTask)
+    setInspectorInitialPlan(detail)
+    void getMarsAuditEvents(50).then(setAuditEvents).catch(() => undefined)
+    void getMarsSystemStatus().then(setSystemStatus).catch(() => undefined)
+    void getMarsModelStatus().then(setModelStatus).catch(() => undefined)
   }
 
   const askMars = async () => {
@@ -593,18 +786,33 @@ function App() {
         </header>
 
         <div className="page-scroll">
+          {systemStatus?.emergency_stop && (
+            <div className="emergency-banner" role="alert">
+              <ShieldWarning size={18} />
+              <div>
+                <strong>Emergency stop active</strong>
+                <span>{systemStatus.reason || 'Planning and model requests are paused.'}</span>
+              </div>
+              <button type="button" onClick={() => void toggleEmergencyStop(false)}>Resume M.A.R.S</button>
+            </div>
+          )}
           {page === 'overview' && (
             <OverviewScreen
               tasks={tasks}
               projects={projects}
               commandText={commandText}
               setCommandText={updateTypedCommand}
+              selectedProjectId={composerProjectId}
+              setSelectedProjectId={setComposerProjectId}
               isListening={isListening}
+              isPlanning={isPlanning}
               toggleListening={toggleListening}
               submitCommand={submitCommand}
               onNavigate={setPage}
               apiState={apiState}
               modelStatus={modelStatus}
+              systemStatus={systemStatus}
+              capabilityCatalog={capabilityCatalog}
               pendingApprovalCount={approvalRequests.filter((item) => item.status === 'pending').length}
             />
           )}
@@ -626,31 +834,93 @@ function App() {
             onClearHistory={() => setConversations([])}
             onRemoveEntry={(id) => setConversations((current) => current.filter((entry) => entry.id !== id))}
           />}
-          {page === 'activity' && <ActivityScreen tasks={tasks} onToast={notify} onCancelTask={cancelQueuedTask} onResolveApproval={resolveApproval} apiState={apiState} logMessage={activityLogMessage} approvals={approvalRegistry} approvalRequests={approvalRequests} />}
-          {page === 'workspace' && <WorkspaceScreen projects={projects} onCreateProject={createProject} onArchiveProject={archiveProject} onToast={notify} />}
-          {page === 'integrations' && <IntegrationsScreen onToast={notify} modelStatus={modelStatus} apiState={apiState} registry={integrationRegistry} />}
-          {page === 'memory' && <MemoryScreen memories={memories} projects={projects} apiState={apiState} onSave={saveMemory} onUpdate={updateMemory} onRemove={removeMemory} />}
-          {page === 'capabilities' && <CapabilitiesScreen onToast={notify} registry={capabilityRegistry} />}
+          {page === 'activity' && <ActivityScreen
+            tasks={tasks}
+            onToast={notify}
+            onCancelTask={cancelQueuedTask}
+            onInspectTask={(task) => { setInspectorInitialPlan(null); setInspectorTask(task) }}
+            onResolveApproval={resolveApproval}
+            apiState={apiState}
+            logMessage={activityLogMessage}
+            approvals={approvalRegistry}
+            approvalRequests={approvalRequests}
+            auditEvents={auditEvents}
+          />}
+          {page === 'workspace' && <WorkspaceScreen
+            projects={projects}
+            tasks={tasks}
+            onCreateProject={createProject}
+            onArchiveProject={archiveProject}
+            onStartProjectTask={(projectId) => { setComposerProjectId(projectId); setPage('overview') }}
+            onToast={notify}
+          />}
+          {page === 'integrations' && <IntegrationsScreen
+            onToast={notify}
+            modelStatus={modelStatus}
+            systemStatus={systemStatus}
+            apiState={apiState}
+            registry={integrationRegistry}
+            onToggleEmergencyStop={toggleEmergencyStop}
+            onRefreshAudit={() => { void getMarsAuditEvents(50).then(setAuditEvents).catch(() => undefined); void getMarsModelStatus().then(setModelStatus).catch(() => undefined) }}
+          />}
+          {page === 'memory' && <MemoryScreen
+            memories={memories}
+            projects={projects}
+            apiState={apiState}
+            projectMemoryRevision={projectMemoryRevision}
+            onSave={saveMemory}
+            onUpdate={updateMemory}
+            onRemove={removeMemory}
+          />}
+          {page === 'capabilities' && <CapabilitiesScreen
+            onToast={notify}
+            catalog={capabilityCatalog}
+            apiState={apiState}
+            isRefreshing={isRefreshingCapabilities}
+            onRefresh={() => void refreshCapabilityScan()}
+            onOpenIntegrations={() => setPage('integrations')}
+          />}
           <footer className="page-footer"><span>{apiState === 'connected' ? 'Local API connected · task execution services are not connected' : 'Local preview data · no services connected'}</span><span>M.A.R.S Experience Plane</span></footer>
         </div>
       </main>
 
-      {searchOpen && (
-        <div className="search-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setSearchOpen(false) }}>
-          <section className="command-menu" role="dialog" aria-modal="true" aria-label="Navigate M.A.R.S">
-            <div className="command-search-row">
-              <MagnifyingGlass size={19} />
-              <input autoFocus value={searchTerm} onChange={(event) => setSearchTerm(event.target.value)} placeholder="Go to a page…" />
-              <button className="escape-key" onClick={() => setSearchOpen(false)}>ESC</button>
-            </div>
-            <div className="command-menu-label">PAGES</div>
-            {filteredNav.length ? filteredNav.map((item) => {
-              const Icon = item.icon
-              return <button className="command-menu-item" key={item.id} onClick={() => { setPage(item.id); setSearchOpen(false); setSearchTerm('') }}><Icon size={18} /><span>{item.label}</span><ArrowRight size={15} /></button>
-            }) : <div className="no-search-results">No matching pages.</div>}
-          </section>
+      <TaskInspectorDialog
+        task={inspectorTask}
+        projects={projects}
+        apiState={apiState}
+        modelConfigured={Boolean(modelStatus?.configured)}
+        emergencyStopped={Boolean(systemStatus?.emergency_stop)}
+        initialPlan={inspectorInitialPlan}
+        onClose={() => { setInspectorTask(null); setInspectorInitialPlan(null) }}
+        onPlanned={handlePlanCreated}
+        onCancelTask={cancelQueuedTask}
+        onToast={notify}
+      />
+
+      <dialog
+        ref={searchDialogRef}
+        className="command-dialog"
+        aria-label="Navigate M.A.R.S"
+        onClose={() => {
+          if (searchDialogRef.current) searchDialogRef.current.returnValue = ''
+          setSearchOpen(false)
+          setSearchTerm('')
+        }}
+        {...({ closedby: 'any' } as Record<string, string>)}
+      >
+        <div className="command-menu">
+          <div className="command-search-row">
+            <MagnifyingGlass size={19} />
+            <input autoFocus value={searchTerm} onChange={(event) => setSearchTerm(event.target.value)} placeholder="Go to a page…" aria-label="Search pages" />
+            <button type="button" className="escape-key" onClick={() => setSearchOpen(false)}>ESC</button>
+          </div>
+          <div className="command-menu-label">PAGES</div>
+          {filteredNav.length ? filteredNav.map((item) => {
+            const Icon = item.icon
+            return <button type="button" className="command-menu-item" key={item.id} onClick={() => { setPage(item.id); setSearchOpen(false); setSearchTerm('') }}><Icon size={18} /><span>{item.label}</span><ArrowRight size={15} /></button>
+          }) : <div className="no-search-results">No matching pages.</div>}
         </div>
-      )}
+      </dialog>
       {toast && <div className="toast" role="status" aria-live="polite"><CheckCircle size={18} weight="fill" />{toast}</div>}
     </div>
   )
@@ -674,47 +944,128 @@ function OverviewScreen({
   projects,
   commandText,
   setCommandText,
+  selectedProjectId,
+  setSelectedProjectId,
   isListening,
+  isPlanning,
   toggleListening,
   submitCommand,
   onNavigate,
   apiState,
   modelStatus,
+  systemStatus,
+  capabilityCatalog,
   pendingApprovalCount,
 }: {
   tasks: Task[]
   projects: ApiProject[]
   commandText: string
   setCommandText: (value: string) => void
+  selectedProjectId: string
+  setSelectedProjectId: (id: string) => void
   isListening: boolean
+  isPlanning: boolean
   toggleListening: () => void
-  submitCommand: (event: FormEvent<HTMLFormElement>) => void | Promise<void>
+  submitCommand: (event: FormEvent<HTMLFormElement>, mode: 'save' | 'plan', contextOptions: PlanContextOptions) => void | Promise<void>
   onNavigate: (page: PageKey) => void
   apiState: 'checking' | 'connected' | 'offline'
   modelStatus: ApiModelStatus | null
+  systemStatus: ApiSystemControlState | null
+  capabilityCatalog: ApiCapabilityCatalog | null
   pendingApprovalCount: number
 }) {
+  const [composerMode, setComposerMode] = useState<'plan' | 'save'>('plan')
+  const [includePrefs, setIncludePrefs] = useState(false)
+  const [includeProjectMemory, setIncludeProjectMemory] = useState(false)
+  const [includeFileMeta, setIncludeFileMeta] = useState(false)
+
+  const canPlan = apiState === 'connected' && Boolean(modelStatus?.configured) && !systemStatus?.emergency_stop
+  const effectiveMode = composerMode === 'plan' && canPlan ? 'plan' : 'save'
+
   const runningTask = tasks.find((task) => task.status === 'Running')
-  const completedCount = tasks.filter((task) => task.status === 'Complete').length
+  const plannedCount = tasks.filter((task) => task.plan_status === 'planned' && task.status !== 'Cancelled').length
   const dateLabel = new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'long', day: 'numeric' }).format(new Date())
+  const installedCount = capabilityCatalog?.summary.installed ?? 0
 
   return (
     <div className="screen overview-screen">
-      <PageHeading eyebrow={dateLabel.toUpperCase()} title="Your day, in focus." description="A clear view of what M.A.R.S is working on and what needs your attention." action={{ label: 'View activity', onClick: () => onNavigate('activity') }} />
+      <PageHeading eyebrow={dateLabel.toUpperCase()} title="Your day, in focus." description="A clear view of what M.A.R.S is planning, what is discovered on your Mac, and what needs your approval." action={{ label: 'View activity', onClick: () => onNavigate('activity') }} />
 
       <section className="command-panel" aria-labelledby="command-title">
         <div className="command-content">
-          <div className="command-kicker"><span className="command-live-dot" /> READY WHEN YOU ARE</div>
+          <div className="command-kicker"><span className="command-live-dot" /> {systemStatus?.emergency_stop ? 'PAUSED · EMERGENCY STOP' : 'READY WHEN YOU ARE'}</div>
           <h2 id="command-title">What should we work on?</h2>
-          <p>Ask M.A.R.S to research, plan, or coordinate a task.</p>
-          <form className="request-form" onSubmit={submitCommand}>
+          <p>Let the Supervisor interpret your objective into a policy-checked plan, or save it directly to the queue.</p>
+          <div className="composer-mode-row" role="group" aria-label="Request mode">
+            <button
+              type="button"
+              className={'mode-pill' + (effectiveMode === 'plan' ? ' active' : '')}
+              disabled={!canPlan}
+              onClick={() => setComposerMode('plan')}
+            >
+              <Sparkle size={12} />Plan with Supervisor
+            </button>
+            <button
+              type="button"
+              className={'mode-pill' + (effectiveMode === 'save' ? ' active' : '')}
+              onClick={() => setComposerMode('save')}
+            >
+              Quick save
+            </button>
+          </div>
+          <form
+            className="request-form"
+            onSubmit={(event) => void submitCommand(event, effectiveMode, {
+              project_id: selectedProjectId || null,
+              include_personal_preferences: includePrefs,
+              include_project_memory: Boolean(selectedProjectId) && includeProjectMemory,
+              include_project_files_metadata: Boolean(selectedProjectId) && includeFileMeta,
+            })}
+          >
             <input value={commandText} onChange={(event) => setCommandText(event.target.value)} placeholder="Tell M.A.R.S what you need…" aria-label="Describe a task" />
             <button type="button" className={'voice-button' + (isListening ? ' listening' : '')} onClick={toggleListening} aria-label={isListening ? 'Stop voice input' : 'Start voice input'}>
               {isListening ? <Waveform size={19} weight="bold" /> : <Microphone size={19} weight="regular" />}
             </button>
-            <button className="send-button" type="submit" aria-label="Add request to preview queue"><PaperPlaneRight size={18} weight="fill" /></button>
+            <button className="send-button" type="submit" disabled={isPlanning || !commandText.trim()} aria-label={effectiveMode === 'plan' ? 'Create and plan task with Supervisor' : 'Save request to queue'}>
+              {isPlanning ? <Clock size={17} /> : <PaperPlaneRight size={18} weight="fill" />}
+            </button>
           </form>
-          <div className="composer-note"><span>Enter to add request</span><span className="note-divider" />Speech input depends on host support</div>
+          <details className="composer-context-details">
+            <summary>
+              Context options
+              {(selectedProjectId || includePrefs || includeProjectMemory || includeFileMeta) && (
+                <span> · custom</span>
+              )}
+            </summary>
+            <div className="composer-context-controls">
+              <label htmlFor="composer-project">
+                Project
+                <select id="composer-project" value={selectedProjectId} onChange={(event) => setSelectedProjectId(event.currentTarget.value)}>
+                  <option value="">None</option>
+                  {projects.filter((project) => project.status === 'active').map((project) => (
+                    <option key={project.id} value={project.id}>{project.name}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="composer-check">
+                <input type="checkbox" checked={includePrefs} onChange={(event) => setIncludePrefs(event.currentTarget.checked)} />
+                <span>Personal preferences</span>
+              </label>
+              <label className="composer-check">
+                <input type="checkbox" disabled={!selectedProjectId} checked={Boolean(selectedProjectId) && includeProjectMemory} onChange={(event) => setIncludeProjectMemory(event.currentTarget.checked)} />
+                <span>Project memories</span>
+              </label>
+              <label className="composer-check">
+                <input type="checkbox" disabled={!selectedProjectId} checked={Boolean(selectedProjectId) && includeFileMeta} onChange={(event) => setIncludeFileMeta(event.currentTarget.checked)} />
+                <span>File names & sizes</span>
+              </label>
+            </div>
+          </details>
+          <div className="composer-note">
+            <span>{isPlanning ? 'Supervisor is interpreting intent & checking policy…' : effectiveMode === 'plan' ? 'Enter to plan (plan only — no actions execute)' : 'Enter to save request'}</span>
+            <span className="note-divider" />
+            Context is opt-in only
+          </div>
         </div>
         <div className="command-art" aria-hidden="true">
           <div className="orbit orbit-one" /><div className="orbit orbit-two" /><div className="orbit orbit-three" />
@@ -730,11 +1081,11 @@ function OverviewScreen({
             <div><div className="section-title-row"><h2>In motion</h2><span className="soft-count">{runningTask ? '01' : '00'}</span></div><p>Tasks currently moving through the system</p></div>
             <button className="text-link" onClick={() => onNavigate('activity')}>All activity<ArrowRight size={15} /></button>
           </div>
-          {runningTask ? <TaskCard task={runningTask} /> : <EmptyState title="No active tasks" detail="Send a request above to start a new task." />}
+          {runningTask ? <TaskCard task={runningTask} /> : <EmptyState title="No active executions" detail={plannedCount ? `${plannedCount} task plan${plannedCount === 1 ? ' is' : 's are'} ready to review in Activity.` : 'Submit a request above to create a policy-checked plan.'} />}
           <div className="task-summary-row">
-            <div className="summary-item"><span className="summary-number">{tasks.filter((task) => task.status === 'Queued').length.toString().padStart(2, '0')}</span><span>Queued</span></div>
+            <div className="summary-item"><span className="summary-number">{plannedCount.toString().padStart(2, '0')}</span><span>Planned</span></div>
             <span className="summary-divider" />
-            <div className="summary-item"><span className="summary-number">{completedCount.toString().padStart(2, '0')}</span><span>Completed today</span></div>
+            <div className="summary-item"><span className="summary-number">{tasks.filter((task) => task.status === 'Queued').length.toString().padStart(2, '0')}</span><span>Queued</span></div>
             <span className="summary-divider" />
             <button className="summary-item approval-summary" onClick={() => onNavigate('activity')}><span className="summary-number">{String(pendingApprovalCount).padStart(2, '0')}</span><span>Needs approval</span><ArrowUpRight size={14} /></button>
           </div>
@@ -748,14 +1099,15 @@ function OverviewScreen({
           <div className="system-host-row">
             <div className="host-avatar"><Cpu size={19} /></div>
             <div><strong>MacBook Air M4</strong><span>Primary execution host</span></div>
-            <span className="online-label"><i className="online-dot" />Available</span>
+            <span className="online-label"><i className="online-dot" />{systemStatus?.emergency_stop ? 'Paused' : 'Available'}</span>
           </div>
           <div className="system-list">
             <div className="system-row"><span><Brain size={16} />Model gateway</span><span className={modelStatus?.configured ? 'available-state' : 'unavailable-state'}>{modelStatus?.configured ? `${modelStatus.provider} configured` : apiState === 'connected' ? 'Provider not configured' : 'Unavailable'}</span></div>
+            <div className="system-row"><span><Lightning size={16} />Host tools detected</span><span className={installedCount > 0 ? 'available-state' : 'unavailable-state'}>{capabilityCatalog ? `${installedCount} installed` : 'Offline'}</span></div>
             <div className="system-row"><span><Globe size={16} />Integrations</span><span className="unavailable-state">0 connected</span></div>
-            <div className="system-row"><span><ShieldCheck size={16} />Permission controls</span><span className="available-state">UI preview</span></div>
+            <div className="system-row"><span><ShieldCheck size={16} />Policy engine</span><span className={apiState === 'connected' ? 'available-state' : 'unavailable-state'}>{apiState === 'connected' ? 'R0–R4 active' : 'Offline'}</span></div>
           </div>
-          <button className="system-footer-link" onClick={() => onNavigate('integrations')}>Configure your system<ArrowRight size={15} /></button>
+          <button className="system-footer-link" onClick={() => onNavigate('capabilities')}>Inspect host capabilities<ArrowRight size={15} /></button>
         </section>
       </div>
 
@@ -885,19 +1237,25 @@ function TaskCard({ task }: { task: Task }) {
   )
 }
 
-function ActivityScreen({ tasks, onToast, onCancelTask, onResolveApproval, apiState, logMessage, approvals, approvalRequests }: {
+function ActivityScreen({ tasks, onToast, onCancelTask, onInspectTask, onResolveApproval, apiState, logMessage, approvals, approvalRequests, auditEvents }: {
   tasks: Task[]
   onToast: (message: string) => void
   onCancelTask: (task: Task) => void
+  onInspectTask: (task: Task) => void
   onResolveApproval: (approvalId: string, decision: 'approve' | 'reject') => Promise<boolean>
   apiState: 'checking' | 'connected' | 'offline'
   logMessage: string
   approvals: ApiRegistry | null
   approvalRequests: ApiApprovalRequest[]
+  auditEvents: ApiAuditEvent[]
 }) {
-  const [filter, setFilter] = useState<'All' | TaskStatus>('All')
+  const [filter, setFilter] = useState<'All' | 'Planned' | TaskStatus>('All')
   const [resolvingApprovalId, setResolvingApprovalId] = useState<string | null>(null)
-  const visibleTasks = filter === 'All' ? tasks : tasks.filter((task) => task.status === filter)
+  const visibleTasks = filter === 'All'
+    ? tasks
+    : filter === 'Planned'
+      ? tasks.filter((task) => task.plan_status === 'planned')
+      : tasks.filter((task) => task.status === filter)
   const pendingApprovals = approvalRequests.filter((approval) => approval.status === 'pending')
   const resolvedApprovals = approvalRequests.filter((approval) => approval.status !== 'pending').slice(0, 10)
   const resolveApproval = async (approvalId: string, decision: 'approve' | 'reject') => {
@@ -907,10 +1265,10 @@ function ActivityScreen({ tasks, onToast, onCancelTask, onResolveApproval, apiSt
   }
   return (
     <div className="screen">
-      <PageHeading eyebrow="TASK HISTORY" title="Activity" description="Follow task progress and review decisions as M.A.R.S works." />
+      <PageHeading eyebrow="TASK HISTORY & GOVERNANCE" title="Activity" description="Inspect Supervisor plans, manage approvals, and audit consequential policy events." />
       <div className="activity-toolbar">
         <div className="filter-tabs" role="tablist" aria-label="Filter activity">
-          {(['All', 'Running', 'Queued', 'Complete', 'Cancelled'] as const).map((option) => <button role="tab" aria-selected={filter === option} className={filter === option ? 'selected' : ''} key={option} onClick={() => setFilter(option)}>{option}</button>)}
+          {(['All', 'Planned', 'Queued', 'Running', 'Complete', 'Cancelled'] as const).map((option) => <button role="tab" aria-selected={filter === option} className={filter === option ? 'selected' : ''} key={option} onClick={() => setFilter(option)}>{option}</button>)}
         </div>
         <span className="preview-note"><i className="status-dot" />{apiState === 'connected' ? 'Live task data' : 'Local preview'}</span>
       </div>
@@ -918,32 +1276,91 @@ function ActivityScreen({ tasks, onToast, onCancelTask, onResolveApproval, apiSt
       <section className="activity-list">
         {visibleTasks.map((task, index) => <div className="activity-row" key={task.id}>
           <div className={'activity-marker ' + task.status.toLowerCase()}>{task.status === 'Complete' ? <Check size={14} weight="bold" /> : task.status === 'Cancelled' ? <X size={14} /> : task.status === 'Running' ? <span /> : <Clock size={14} />}</div>
-          <div className="activity-row-content"><div className="activity-title-line"><h2>{task.title}</h2><span className={'task-status ' + task.status.toLowerCase()}><i />{task.status}</span></div><p>{task.detail}</p><div className="activity-row-meta"><span>{task.id}</span><span>{task.agent}</span><span>{task.time}</span></div>{task.progress !== undefined && <div className="task-progress activity-progress"><span style={{ width: task.progress + '%' }} /></div>}</div>
-          {task.status === 'Queued' && apiState === 'connected'
-            ? <button className="cancel-task" aria-label={'Cancel queued task: ' + task.title} title="Cancel queued task" onClick={() => onCancelTask(task)}><X size={14} />Cancel</button>
-            : <button className="row-menu" aria-label={'More options for ' + task.title} onClick={() => onToast('No additional task controls are available for this item.')}><DotsThree size={20} /></button>}
+          <div className="activity-row-content">
+            <div className="activity-title-line">
+              <h2>{task.title}</h2>
+              <div className="activity-badges">
+                {task.plan_status === 'planned' && <span className="plan-pill">PLANNED</span>}
+                {task.risk_level && <span className={'risk-badge risk-' + task.risk_level.toLowerCase()}>{task.risk_level}</span>}
+                <span className={'task-status ' + task.status.toLowerCase()}><i />{task.status}</span>
+              </div>
+            </div>
+            <p>{task.detail}</p>
+            <div className="activity-row-meta">
+              <span>{task.id}</span>
+              <span>{task.agent}</span>
+              {task.interaction_type && <span>{task.interaction_type}</span>}
+              <span>{task.time}</span>
+            </div>
+            {task.progress !== undefined && <div className="task-progress activity-progress"><span style={{ width: task.progress + '%' }} /></div>}
+          </div>
+          <div className="activity-row-actions">
+            <button type="button" className="inspect-task-btn" onClick={() => onInspectTask(task)}>
+              {task.plan_status === 'planned' ? 'Inspect plan' : 'Inspect / Plan'}
+            </button>
+            {task.status === 'Queued' && apiState === 'connected'
+              ? <button className="cancel-task" aria-label={'Cancel queued task: ' + task.title} title="Cancel queued task" onClick={() => onCancelTask(task)}><X size={14} />Cancel</button>
+              : <button className="row-menu" aria-label={'More options for ' + task.title} onClick={() => onToast('Open Inspect to review task details and attachments.')}><DotsThree size={20} /></button>}
+          </div>
           {index < visibleTasks.length - 1 && <span className="activity-connector" />}
         </div>)}
-        {!visibleTasks.length && <EmptyState title="Nothing in this filter" detail="New task activity will appear here." />}
+        {!visibleTasks.length && <EmptyState title="Nothing in this filter" detail="New task activity and Supervisor plans will appear here." />}
       </section>
       <section className="approval-inbox content-section">
         <div className="approval-inbox-heading"><div className="approval-symbol"><ShieldCheck size={20} /></div><div><h2>Approval inbox</h2><p>{approvals?.message ?? 'Start the local API to check the approval service.'}</p></div><span className="approval-count">{String(pendingApprovals.length).padStart(2, '0')}</span></div>
         {pendingApprovals.length ? <div className="approval-request-list">{pendingApprovals.map((approval) => <article className="approval-request" key={approval.id}>
-          <div className="approval-request-heading"><h3>{approval.title}</h3><span>NEEDS REVIEW</span></div>
+          <div className="approval-request-heading">
+            <h3>{approval.title}</h3>
+            <div className="activity-badges">
+              {approval.risk_level && <span className={'risk-badge risk-' + approval.risk_level.toLowerCase()}>{approval.risk_level}</span>}
+              <span className="approval-needs-review">NEEDS REVIEW</span>
+            </div>
+          </div>
           <p>{approval.detail || 'No additional details were provided.'}</p>
-          <div className="approval-request-meta"><span>{approval.source}</span>{approval.task_id && <span>{approval.task_id}</span>}<span>{new Date(approval.created_at).toLocaleString()}</span></div>
+          <div className="approval-request-meta">
+            <span>{approval.source}</span>
+            {approval.task_id && <span>{approval.task_id}</span>}
+            {approval.bound_target && <span>Target: {approval.bound_target}</span>}
+            {approval.action_hash && <span>Hash: {approval.action_hash.slice(0, 12)}</span>}
+            {approval.expires_at && <span>Expires: {new Date(approval.expires_at).toLocaleString()}</span>}
+          </div>
           <div className="approval-request-actions"><button disabled={apiState !== 'connected' || resolvingApprovalId !== null} onClick={() => void resolveApproval(approval.id, 'reject')}>Reject</button><button disabled={apiState !== 'connected' || resolvingApprovalId !== null} onClick={() => void resolveApproval(approval.id, 'approve')}>{resolvingApprovalId === approval.id ? 'Saving…' : 'Approve'}</button></div>
-        </article>)}</div> : <EmptyState title="No approvals waiting" detail={apiState === 'connected' ? 'New requests from connected services will appear here. Decisions are recorded, but actions do not run in this phase.' : 'Connect the local API to load approval requests.'} />}
-        {resolvedApprovals.length > 0 && <details className="approval-history"><summary>Recently resolved ({resolvedApprovals.length})</summary>{resolvedApprovals.map((approval) => <div className="approval-resolved" key={approval.id}><div><strong>{approval.title}</strong><span>{approval.source} · {new Date(approval.updated_at).toLocaleString()}</span></div><b className={approval.status}>{approval.status}</b></div>)}</details>}
+        </article>)}</div> : <EmptyState title="No approvals waiting" detail={apiState === 'connected' ? 'Policy-flagged R3 plan steps and requests from connected services will appear here. Decisions are single-use and bound to exact arguments.' : 'Connect the local API to load approval requests.'} />}
+        {resolvedApprovals.length > 0 && <details className="approval-history"><summary>Recently resolved ({resolvedApprovals.length})</summary>{resolvedApprovals.map((approval) => <div className="approval-resolved" key={approval.id}><div><strong>{approval.title}</strong><span>{approval.source} · {new Date(approval.updated_at).toLocaleString()}{approval.action_hash ? ` · ${approval.action_hash.slice(0, 10)}` : ''}</span></div><b className={approval.status}>{approval.status}</b></div>)}</details>}
+      </section>
+      <section className="audit-panel content-section">
+        <div className="section-heading">
+          <div><h2>Audit history</h2><p>Append-only trail of tasks, Supervisor plans, policy decisions, provider checks, and emergency stop events</p></div>
+          <span className="soft-count">{String(auditEvents.length).padStart(2, '0')}</span>
+        </div>
+        {auditEvents.length ? (
+          <div className="audit-list">
+            {auditEvents.slice(0, 25).map((event) => (
+              <div className="audit-row" key={event.id}>
+                <span className="audit-type">{event.event_type}</span>
+                <p>{event.summary}</p>
+                <div className="audit-meta">
+                  {event.risk_level && <span className={'risk-badge risk-' + event.risk_level.toLowerCase()}>{event.risk_level}</span>}
+                  {event.decision && <span className="audit-decision">{event.decision}</span>}
+                  <time dateTime={event.created_at}>{new Date(event.created_at).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</time>
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <EmptyState title="No audit events yet" detail={apiState === 'connected' ? 'Events appear here as you plan tasks, decide approvals, or toggle emergency stop.' : 'Connect the local API to view audit events.'} />
+        )}
       </section>
     </div>
   )
 }
 
-function WorkspaceScreen({ projects, onCreateProject, onArchiveProject, onToast }: {
+function WorkspaceScreen({ projects, tasks, onCreateProject, onArchiveProject, onStartProjectTask, onToast }: {
   projects: ApiProject[]
+  tasks: Task[]
   onCreateProject: (name: string, description: string) => Promise<boolean>
   onArchiveProject: (projectId: string) => void
+  onStartProjectTask: (projectId: string) => void
   onToast: (message: string) => void
 }) {
   const [formOpen, setFormOpen] = useState(false)
@@ -1034,8 +1451,9 @@ function WorkspaceScreen({ projects, onCreateProject, onArchiveProject, onToast 
         {projects.map((project, index) => <article className={'project-card' + (index === 0 && project.status === 'active' ? ' project-featured' : '')} key={project.id}>
           <div className="project-top"><span className={'project-icon' + (project.status === 'archived' ? ' muted-icon' : '')}><FolderOpen size={18} /></span><span className={'project-state' + (project.status === 'archived' ? ' example-state' : '')}><i className="status-dot" />{project.status}</span></div>
           <div className="project-content"><span className="project-type">LOCAL PROJECT · {project.status.toUpperCase()}</span><h2>{project.name}</h2><p>{project.description || 'No description provided.'}</p></div>
-          <div className="project-bottom"><span><FileText size={14} />{filesLoaded[project.id] ? `${(filesByProject[project.id] ?? []).length} file${(filesByProject[project.id] ?? []).length === 1 ? '' : 's'}` : 'Loading files'}</span><div className="project-actions">
+          <div className="project-bottom"><span><FileText size={14} />{filesLoaded[project.id] ? `${(filesByProject[project.id] ?? []).length} file${(filesByProject[project.id] ?? []).length === 1 ? '' : 's'}` : 'Loading files'} · {tasks.filter((task) => task.project_id === project.id).length} task{tasks.filter((task) => task.project_id === project.id).length === 1 ? '' : 's'}</span><div className="project-actions">
             <input ref={(element) => { fileInputs.current[project.id] = element }} className="project-file-input" type="file" accept=".csv,.docx,.heic,.heif,.jpeg,.jpg,.json,.md,.pdf,.png,.txt,.webp" onChange={(event) => { const file = event.currentTarget.files?.[0]; if (file) void uploadProjectFile(project.id, file); event.currentTarget.value = '' }} />
+            {project.status === 'active' && <button className="archive-project-button" onClick={() => onStartProjectTask(project.id)}>Plan task</button>}
             {project.status === 'active' && <button className="archive-project-button" disabled={uploadingProjectId === project.id} onClick={() => fileInputs.current[project.id]?.click()}>{uploadingProjectId === project.id ? 'Uploading…' : 'Add file'}</button>}
             {project.status === 'active' && <button className="archive-project-button" onClick={() => onArchiveProject(project.id)}>Archive</button>}
           </div></div>
@@ -1049,12 +1467,60 @@ function WorkspaceScreen({ projects, onCreateProject, onArchiveProject, onToast 
   )
 }
 
-function IntegrationsScreen({ onToast, modelStatus, apiState, registry }: { onToast: (message: string) => void; modelStatus: ApiModelStatus | null; apiState: 'checking' | 'connected' | 'offline'; registry: ApiRegistry | null }) {
+function IntegrationsScreen({ onToast, modelStatus, systemStatus, apiState, registry, onToggleEmergencyStop, onRefreshAudit }: {
+  onToast: (message: string) => void
+  modelStatus: ApiModelStatus | null
+  systemStatus: ApiSystemControlState | null
+  apiState: 'checking' | 'connected' | 'offline'
+  registry: ApiRegistry | null
+  onToggleEmergencyStop: (stop: boolean, reason?: string) => Promise<void>
+  onRefreshAudit: () => void
+}) {
+  const [probing, setProbing] = useState(false)
+  const [probeResult, setProbeResult] = useState<{ ok: boolean; text: string } | null>(null)
+  const [stopReason, setStopReason] = useState('')
+
+  const runProbe = async () => {
+    if (probing) return
+    setProbing(true)
+    setProbeResult(null)
+    try {
+      const result: ApiModelProbeResponse = await probeMarsModelProvider()
+      setProbeResult({ ok: true, text: result.detail })
+      onRefreshAudit()
+    } catch (error) {
+      setProbeResult({
+        ok: false,
+        text: error instanceof Error ? error.message : 'Provider probe failed.',
+      })
+    } finally {
+      setProbing(false)
+    }
+  }
+
   return (
     <div className="screen">
-      <PageHeading eyebrow="SYSTEM INTEGRATIONS" title="Connected tools" description="M.A.R.S checks its registered capabilities before planning work. Nothing is connected in this preview." />
+      <PageHeading eyebrow="CONTROL CENTRE & INTEGRATIONS" title="Connected tools" description="Manage model providers, safety controls, and permissioned integrations. No external app connector is registered yet." />
       <section className="provider-panel content-section">
-        <div className="section-heading"><div><h2>Model providers</h2><p>Backend-only credentials and local token allowance</p></div><span className={'status-label' + (modelStatus?.configured ? ' connected' : '')}><i className="status-dot" />{modelStatus?.configured ? 'CONFIGURED' : apiState === 'connected' ? 'NOT CONFIGURED' : 'API UNAVAILABLE'}</span></div>
+        <div className="section-heading">
+          <div><h2>Model providers</h2><p>Backend-only credentials and local token allowance</p></div>
+          <div className="provider-heading-actions">
+            <button
+              type="button"
+              className="archive-project-button"
+              disabled={apiState !== 'connected' || !modelStatus?.configured || Boolean(systemStatus?.emergency_stop) || probing}
+              onClick={() => void runProbe()}
+            >
+              {probing ? 'Testing…' : 'Test connection'}
+            </button>
+            <span className={'status-label' + (modelStatus?.configured ? ' connected' : '')}><i className="status-dot" />{modelStatus?.configured ? 'CONFIGURED' : apiState === 'connected' ? 'NOT CONFIGURED' : 'API UNAVAILABLE'}</span>
+          </div>
+        </div>
+        {probeResult && (
+          <p className={'probe-result' + (probeResult.ok ? ' ok' : ' fail')} role="status">
+            {probeResult.text}
+          </p>
+        )}
         {modelStatus ? <>
           <div className="provider-summary"><strong>{modelStatus.provider}</strong><span>{modelStatus.model}</span><span>{modelStatus.tokens_today.toLocaleString()} / {modelStatus.daily_token_limit.toLocaleString()} tokens today</span></div>
           <div className="provider-usage" role="progressbar" aria-label="Today's model token allowance" aria-valuemin={0} aria-valuemax={modelStatus.daily_token_limit} aria-valuenow={modelStatus.tokens_today}><span style={{ width: `${Math.min(100, modelStatus.daily_token_limit ? modelStatus.tokens_today / modelStatus.daily_token_limit * 100 : 0)}%` }} /></div>
@@ -1064,6 +1530,48 @@ function IntegrationsScreen({ onToast, modelStatus, apiState, registry }: { onTo
             return <div className="provider-row" key={provider.provider}><div><strong>{provider.provider}</strong><span>{provider.model}</span></div><span className={active ? 'available-state' : 'unavailable-state'}>{state}</span></div>
           })}</div>
         </> : <div className="provider-unavailable">{apiState === 'connected' ? 'Provider status could not be loaded from the local API.' : 'Start the local API to see configured providers and usage.'}</div>}
+      </section>
+      <section className="safety-panel content-section">
+        <div className="section-heading">
+          <div>
+            <h2>Safety & emergency stop</h2>
+            <p>Immediately pause all Supervisor planning and model gateway requests on this host.</p>
+          </div>
+          <span className={'safety-state-pill' + (systemStatus?.emergency_stop ? ' stopped' : ' active')}>
+            {systemStatus?.emergency_stop ? 'STOPPED' : 'ACTIVE'}
+          </span>
+        </div>
+        <div className="safety-controls">
+          {!systemStatus?.emergency_stop ? (
+            <>
+              <input
+                type="text"
+                value={stopReason}
+                maxLength={400}
+                onChange={(event) => setStopReason(event.currentTarget.value)}
+                placeholder="Optional reason for pausing (recorded in audit log)"
+                aria-label="Emergency stop reason"
+              />
+              <button
+                type="button"
+                className="emergency-stop-btn"
+                disabled={apiState !== 'connected'}
+                onClick={() => { void onToggleEmergencyStop(true, stopReason); setStopReason('') }}
+              >
+                <ShieldWarning size={15} />Emergency stop
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="resume-btn"
+              disabled={apiState !== 'connected'}
+              onClick={() => void onToggleEmergencyStop(false)}
+            >
+              <ShieldCheck size={15} />Resume M.A.R.S
+            </button>
+          )}
+        </div>
       </section>
       <div className="integration-intro"><div className="integration-intro-icon"><GearSix size={21} /></div><div><strong>One permissioned connection layer.</strong><p>{registry?.message ?? 'Integration status is unavailable until the local API connects.'} Official APIs and supported connectors will show their scopes, health, and risk level here.</p></div><span className="integration-zero">{registry ? String(registry.items.length).padStart(2, '0') : '—'} <small>CONNECTED</small></span></div>
       <div className="integration-list">
@@ -1097,10 +1605,11 @@ function integrationDescription(name: string) {
 }
 
 
-function MemoryScreen({ memories, projects, apiState, onSave, onUpdate, onRemove }: {
+function MemoryScreen({ memories, projects, apiState, projectMemoryRevision, onSave, onUpdate, onRemove }: {
   memories: MemoryEntry[]
   projects: ApiProject[]
   apiState: 'checking' | 'connected' | 'offline'
+  projectMemoryRevision: number
   onSave: (text: string) => Promise<boolean>
   onUpdate: (id: string, text: string) => Promise<boolean>
   onRemove: (id: string) => Promise<void>
@@ -1138,12 +1647,8 @@ function MemoryScreen({ memories, projects, apiState, onSave, onUpdate, onRemove
       }
     }
     void refresh()
-    const socket = subscribeToMarsEvents(() => undefined, () => { void refresh() })
-    return () => {
-      active = false
-      socket?.close()
-    }
-  }, [selectedProjectId, apiState])
+    return () => { active = false }
+  }, [selectedProjectId, apiState, projectMemoryRevision])
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -1239,17 +1744,123 @@ function MemoryScreen({ memories, projects, apiState, onSave, onUpdate, onRemove
   )
 }
 
-function CapabilitiesScreen({ onToast, registry }: { onToast: (message: string) => void; registry: ApiRegistry | null }) {
+function CapabilitiesScreen({ onToast, catalog, apiState, isRefreshing, onRefresh, onOpenIntegrations }: {
+  onToast: (message: string) => void
+  catalog: ApiCapabilityCatalog | null
+  apiState: 'checking' | 'connected' | 'offline'
+  isRefreshing: boolean
+  onRefresh: () => void
+  onOpenIntegrations: () => void
+}) {
+  const [category, setCategory] = useState<'all' | ApiCapabilityCategory>('all')
+  const [gapQuery, setGapQuery] = useState('')
+  const [gapReport, setGapReport] = useState<ApiCapabilityGapReport | null>(null)
+  const [checkingGaps, setCheckingGaps] = useState(false)
+
+  const items = catalog?.items ?? []
+  const filteredItems = category === 'all' ? items : items.filter((item) => item.category === category)
+
+  const runGapCheck = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const requirements = gapQuery.split(',').map((part) => part.trim()).filter(Boolean)
+    if (!requirements.length || checkingGaps) return
+    setCheckingGaps(true)
+    try {
+      const report = await checkMarsCapabilityGaps(requirements)
+      setGapReport(report)
+    } catch {
+      onToast('Could not run capability gap analysis.')
+    } finally {
+      setCheckingGaps(false)
+    }
+  }
+
+  const categoryLabels: Array<['all' | ApiCapabilityCategory, string]> = [
+    ['all', 'All'],
+    ['system_service', 'Services'],
+    ['cli_tool', 'CLI tools'],
+    ['ai_agent', 'AI agents'],
+    ['desktop_app', 'Apps'],
+    ['integration', 'Integrations'],
+  ]
+
   return (
     <div className="screen">
-      <PageHeading eyebrow="CAPABILITY REGISTRY" title="What M.A.R.S can do" description="Current service readiness from the local API. A listed capability does not grant permission or trigger execution." action={{ label: 'Review integrations', onClick: () => onToast('No application connectors are registered yet.') }} />
-      <div className="capability-overview"><div className="capability-overview-mark"><Lightning size={20} /></div><div><strong>Capability status is informational.</strong><p>{registry?.message ?? 'Connect the local API to load the current capability registry.'}</p></div><span className="registry-state">{registry?.state.toUpperCase() ?? 'UNAVAILABLE'}</span></div>
-      <section className="capability-list">
-        {registry?.items.map((capability, index) => <article className="capability-row" key={capability.name}><div className={'capability-number number-' + (index % 4 + 1)}>{String(index + 1).padStart(2, '0')}</div><div className="capability-copy"><span>SYSTEM STATUS</span><h2>{capability.name}</h2><p>{capability.detail}</p></div><span className={'capability-state ' + (capability.status === 'available' || capability.status === 'enabled' ? 'partial' : 'unavailable')}><i />{capability.status.replaceAll('_', ' ')}</span><button className="capability-more" aria-label={'More about ' + capability.name} onClick={() => onToast(capability.detail)}><ArrowUpRight size={17} /></button></article>)}
-        {registry && !registry.items.length && <EmptyState title="No capabilities registered" detail={registry.message} />}
-        {!registry && <EmptyState title="Capability status unavailable" detail="Start the local API and refresh to load the current registry." />}
+      <PageHeading
+        eyebrow="CAPABILITY INTELLIGENCE"
+        title="What M.A.R.S can do"
+        description="Live runtime services and read-only host discovery on this Mac. Detecting an app or CLI tool does not connect or authorise it."
+        action={{ label: isRefreshing ? 'Scanning…' : 'Refresh host scan', onClick: onRefresh }}
+      />
+      <div className="capability-overview">
+        <div className="capability-overview-mark"><Lightning size={20} /></div>
+        <div>
+          <strong>{catalog ? `${catalog.host_os} (${catalog.host_arch}) · ${catalog.summary.available ?? 0} available · ${catalog.summary.installed ?? 0} installed locally · ${catalog.summary.not_connected ?? 0} disconnected · ${catalog.summary.missing ?? 0} missing` : 'Capability status unavailable'}</strong>
+          <p>{catalog?.message ?? 'Connect the local API to run read-only capability discovery.'}</p>
+        </div>
+        <button type="button" className="archive-project-button" onClick={onOpenIntegrations}>Integrations</button>
+      </div>
+
+      <section className="gap-checker content-section">
+        <div className="section-heading">
+          <div><h2>Capability gap check</h2><p>Compare comma-separated requirements against what is actually available on this host</p></div>
+        </div>
+        <form className="memory-form" onSubmit={(event) => void runGapCheck(event)}>
+          <input
+            value={gapQuery}
+            onChange={(event) => setGapQuery(event.currentTarget.value)}
+            placeholder="For example: ffmpeg, davinci resolve, playwright, gmail, framer"
+            aria-label="Required capabilities to check"
+          />
+          <button type="submit" disabled={!gapQuery.trim() || apiState !== 'connected' || checkingGaps}>
+            {checkingGaps ? 'Checking…' : 'Check gaps'}
+          </button>
+        </form>
+        {gapReport && (
+          <ul className="gap-list">
+            {gapReport.gaps.map((gap) => (
+              <li className={'gap-row gap-' + gap.status} key={gap.requirement}>
+                <div className="gap-row-top">
+                  <strong>{gap.requirement}{gap.matched_name ? ` → ${gap.matched_name}` : ''}</strong>
+                  <span className={'gap-status-badge ' + gap.status}>{gap.status.replaceAll('_', ' ')}</span>
+                </div>
+                <p>{gap.detail}</p>
+                <small>{gap.recommendation}</small>
+              </li>
+            ))}
+          </ul>
+        )}
       </section>
-      <div className="capability-principle"><div className="principle-icon"><ShieldCheck size={20} /></div><div><strong>Models can recommend an action. Only policy can authorise one.</strong><p>The capability registry and policy engine remain separate from model reasoning.</p></div></div>
+
+      <div className="capability-filter-bar">
+        <div className="filter-tabs" role="tablist" aria-label="Filter capabilities by category">
+          {categoryLabels.map(([id, label]) => (
+            <button role="tab" aria-selected={category === id} className={category === id ? 'selected' : ''} key={id} onClick={() => setCategory(id)}>{label}</button>
+          ))}
+        </div>
+        {catalog && <span className="preview-note">Scanned {new Date(catalog.scanned_at).toLocaleTimeString()}</span>}
+      </div>
+
+      <section className="capability-list">
+        {filteredItems.map((capability, index) => (
+          <article className="capability-row" key={capability.id}>
+            <div className={'capability-number number-' + (index % 4 + 1)}>{String(index + 1).padStart(2, '0')}</div>
+            <div className="capability-copy">
+              <span>{capability.category.replaceAll('_', ' ')} · {capability.source === 'host_probe' ? 'HOST PROBE' : 'RUNTIME'}{capability.version ? ` · ${capability.version}` : ''}</span>
+              <h2>{capability.name}</h2>
+              <p>{capability.detail}{capability.install_hint && capability.status === 'missing' ? ` Hint: ${capability.install_hint}` : ''}</p>
+            </div>
+            <span className={'risk-badge risk-' + capability.risk_level.toLowerCase()}>{capability.risk_level}</span>
+            <span className={'capability-state ' + (capability.status === 'available' || capability.status === 'enabled' ? 'ready' : capability.status === 'installed' ? 'partial' : 'unavailable')}>
+              <i />{capability.status.replaceAll('_', ' ')}
+            </span>
+            <button className="capability-more" aria-label={'More about ' + capability.name} onClick={() => onToast(capability.detail)}><ArrowUpRight size={17} /></button>
+          </article>
+        ))}
+        {catalog && !filteredItems.length && <EmptyState title="Nothing in this category" detail="Choose another category filter to view discovered capabilities." />}
+        {!catalog && <EmptyState title="Capability status unavailable" detail="Start the local API and refresh to load the current registry." />}
+      </section>
+      <div className="capability-principle"><div className="principle-icon"><ShieldCheck size={20} /></div><div><strong>Models can recommend an action. Only policy can authorise one.</strong><p>The capability registry, host probes, and R0–R4 policy engine remain separate from model reasoning.</p></div></div>
     </div>
   )
 }
