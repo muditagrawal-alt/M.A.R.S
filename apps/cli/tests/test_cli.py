@@ -506,3 +506,36 @@ def test_task_plan_and_audit_and_emergency_stop_commands(monkeypatch):
     assert "Emergency stop engaged" in stopped.stdout
     assert resumed.exit_code == 0
     assert "M.A.R.S resumed" in resumed.stdout
+
+
+def test_new_all_phase_cli_commands(monkeypatch):
+    def fake_request(method, url, **kwargs):
+        if url.endswith("/api/v1/tools"):
+            return response(method, url, [{"name": "git_status", "connector_id": "local_git", "risk_level": "R0", "source": "builtin", "description": "Git status"}])
+        if url.endswith("/api/v1/agents/manifests"):
+            return response(method, url, [{"id": "research_agent", "name": "Research Agent", "role": "research", "max_risk_autonomous": "R1", "health": "ready"}])
+        if url.endswith("/api/v1/extensions/catalog"):
+            return response(method, url, [{"id": "ffmpeg", "name": "FFmpeg", "license": "LGPL", "installed_locally": True, "install_command": "brew install ffmpeg"}])
+        if url.endswith("/api/v1/voice/voices"):
+            return response(method, url, {"engine": "macos_say", "recommended_voice": "Daniel", "recommended_locale": "en-GB", "note": "British voice"})
+        if url.endswith("/api/v1/metrics"):
+            return response(method, url, {
+                "tasks": {"total": 2, "completion_rate": 0.5},
+                "agent_runs": {"total": 3, "succeeded": 2, "failed": 1, "avg_duration_ms": 120},
+                "tool_calls": {"total": 4, "succeeded": 3, "blocked": 1, "failed": 0},
+                "knowledge": {"research_reports": 1, "creative_briefs": 1, "generated_assets": 2},
+            })
+        if "/api/v1/search" in url:
+            return response(method, url, {"results": [{"kind": "research", "title": "Paper", "snippet": "matched [term]"}]})
+        if url.endswith("/execute"):
+            return response(method, url, {"status": "complete", "task_id": "TASK-1", "detail": "Done"})
+        return response(method, url, {})
+
+    monkeypatch.setattr(main.httpx, "request", fake_request)
+    assert "git_status" in runner.invoke(main.app, ["tools", "list"]).stdout
+    assert "research_agent" in runner.invoke(main.app, ["agent", "manifests"]).stdout
+    assert "ffmpeg" in runner.invoke(main.app, ["extension", "list"]).stdout
+    assert "Daniel" in runner.invoke(main.app, ["voice", "voices"]).stdout
+    assert "completion rate" in runner.invoke(main.app, ["metrics"]).stdout
+    assert "Paper" in runner.invoke(main.app, ["search", "term"]).stdout
+    assert "COMPLETE" in runner.invoke(main.app, ["task", "execute", "TASK-1"]).stdout
