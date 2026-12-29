@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sqlite3
+import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -20,8 +21,14 @@ from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Request, Resp
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from jsonschema import Draft202012Validator, ValidationError as JsonSchemaValidationError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError as PydanticValidationError
 from dotenv import load_dotenv
+from mars_api.capabilities import (
+    CapabilityCatalog,
+    CapabilityGapReport,
+    analyze_capability_gaps,
+    discover_capabilities,
+)
 from mars_api.models import (
     GenerateRequest,
     GenerateResponse,
@@ -30,6 +37,17 @@ from mars_api.models import (
     ModelProviderError,
     ModelStatus,
     TokenUsage,
+)
+from mars_api.policy import RiskLevel
+from mars_api.supervisor import (
+    ContextManifest,
+    IntentRecord,
+    PlanValidationError,
+    SUPERVISOR_OUTPUT_SCHEMA,
+    SupervisorPlanDraft,
+    build_context_bundle,
+    build_supervisor_prompt,
+    evaluate_and_finalize_plan,
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[4]
@@ -49,6 +67,30 @@ DB_PATH = DATA_DIR / "mars-experience.sqlite3"
 
 class TaskCreate(BaseModel):
     objective: str = Field(min_length=1, max_length=4000)
+    project_id: str | None = Field(default=None, max_length=80)
+
+
+class TaskPlanRequest(BaseModel):
+    objective: str = Field(min_length=1, max_length=4000)
+    project_id: str | None = Field(default=None, max_length=80)
+    include_personal_preferences: bool = False
+    include_project_memory: bool = False
+    include_project_files_metadata: bool = False
+
+
+class ExistingTaskPlanRequest(BaseModel):
+    project_id: str | None = Field(default=None, max_length=80)
+    include_personal_preferences: bool = False
+    include_project_memory: bool = False
+    include_project_files_metadata: bool = False
+
+
+class EmergencyStopRequest(BaseModel):
+    reason: str = Field(default="Paused by user from M.A.R.S Control Room.", max_length=400)
+
+
+class CapabilityGapRequest(BaseModel):
+    requirements: list[str] = Field(min_length=1, max_length=30)
 
 
 class ProjectCreate(BaseModel):
@@ -120,6 +162,89 @@ class ApprovalRequestRecord(BaseModel):
     status: Literal["pending", "approved", "rejected"]
     created_at: str
     updated_at: str
+    risk_level: RiskLevel | None = None
+    action_hash: str | None = None
+    bound_target: str | None = None
+    expires_at: str | None = None
+    consumed_at: str | None = None
+
+
+class TaskNodeRecord(BaseModel):
+    id: str
+    plan_id: str
+    task_id: str
+    step_key: str
+    position: int
+    title: str
+    description: str
+    agent_role: str
+    required_capability: str | None = None
+    depends_on: list[str]
+    risk_level: RiskLevel
+    policy_decision: Literal["plan_only", "requires_approval", "blocked"]
+    policy_reason: str
+    action_target: str
+    verification_criteria: str
+    capability_status: str
+    status: Literal["planned", "awaiting_approval", "blocked", "approved", "rejected", "cancelled"]
+    approval_id: str | None = None
+    action_hash: str
+    created_at: str
+
+
+class TaskPlanRecord(BaseModel):
+    id: str
+    task_id: str
+    intent: IntentRecord
+    plan_summary: str
+    context_manifest: ContextManifest
+    capability_gaps: CapabilityGapReport
+    policy_summary: str
+    provider: str
+    model: str
+    overall_risk_level: RiskLevel
+    created_at: str
+
+
+class TaskPlanDetail(BaseModel):
+    task: TaskRecord
+    plan: TaskPlanRecord
+    nodes: list[TaskNodeRecord]
+    approvals_created: list[ApprovalRequestRecord] = Field(default_factory=list)
+
+
+class AuditEventRecord(BaseModel):
+    id: str
+    event_type: str
+    actor: str
+    task_id: str | None = None
+    approval_id: str | None = None
+    risk_level: RiskLevel | None = None
+    decision: str | None = None
+    summary: str
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: str
+
+
+class SystemControlState(BaseModel):
+    emergency_stop: bool
+    reason: str
+    updated_at: str | None = None
+    active_provider: str
+    active_model: str
+    model_configured: bool
+    pending_approvals: int
+    planned_tasks: int
+    queued_tasks: int
+
+
+class ModelProbeResponse(BaseModel):
+    ok: bool
+    provider: str
+    model: str
+    latency_ms: int
+    usage: TokenUsage
+    detail: str
 
 
 class TaskAttachmentRecord(BaseModel):
@@ -149,6 +274,10 @@ class TaskRecord(BaseModel):
     status: Literal["queued", "running", "complete", "cancelled"]
     agent: str
     created_at: str
+    project_id: str | None = None
+    plan_status: Literal["unplanned", "planned"] = "unplanned"
+    risk_level: RiskLevel | None = None
+    interaction_type: str | None = None
 
 
 class RegistryStatus(BaseModel):
@@ -234,6 +363,12 @@ def connect_db() -> sqlite3.Connection:
     return connection
 
 
+def _ensure_column(connection: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+    existing = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in existing:
+        connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
 def initialize_db() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     with connect_db() as connection:
@@ -249,6 +384,10 @@ def initialize_db() -> None:
             )
             """
         )
+        _ensure_column(connection, "tasks", "project_id", "TEXT")
+        _ensure_column(connection, "tasks", "plan_status", "TEXT NOT NULL DEFAULT 'unplanned'")
+        _ensure_column(connection, "tasks", "risk_level", "TEXT")
+        _ensure_column(connection, "tasks", "interaction_type", "TEXT")
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS model_usage (
@@ -309,6 +448,82 @@ def initialize_db() -> None:
             )
             """
         )
+        _ensure_column(connection, "approval_requests", "risk_level", "TEXT")
+        _ensure_column(connection, "approval_requests", "action_hash", "TEXT")
+        _ensure_column(connection, "approval_requests", "bound_target", "TEXT")
+        _ensure_column(connection, "approval_requests", "expires_at", "TEXT")
+        _ensure_column(connection, "approval_requests", "consumed_at", "TEXT")
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS task_plans (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL UNIQUE,
+                intent_json TEXT NOT NULL,
+                plan_summary TEXT NOT NULL,
+                context_manifest_json TEXT NOT NULL,
+                capability_gaps_json TEXT NOT NULL,
+                policy_summary TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                overall_risk_level TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS task_nodes (
+                id TEXT PRIMARY KEY,
+                plan_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                step_key TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                agent_role TEXT NOT NULL,
+                required_capability TEXT,
+                depends_on_json TEXT NOT NULL,
+                risk_level TEXT NOT NULL,
+                policy_decision TEXT NOT NULL,
+                policy_reason TEXT NOT NULL,
+                action_target TEXT NOT NULL,
+                verification_criteria TEXT NOT NULL,
+                capability_status TEXT NOT NULL,
+                status TEXT NOT NULL,
+                approval_id TEXT,
+                action_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(plan_id) REFERENCES task_plans(id) ON DELETE CASCADE,
+                FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS audit_events (
+                id TEXT PRIMARY KEY,
+                event_type TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                task_id TEXT,
+                approval_id TEXT,
+                risk_level TEXT,
+                decision TEXT,
+                summary TEXT NOT NULL,
+                metadata_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS system_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS push_subscriptions (
@@ -350,8 +565,18 @@ def initialize_db() -> None:
         connection.execute("UPDATE tasks SET agent = 'Not assigned' WHERE agent = 'Supervisor'")
 
 
+TASK_COLUMNS = "id, title, detail, status, agent, created_at, project_id, plan_status, risk_level, interaction_type"
+APPROVAL_COLUMNS = (
+    "id, title, detail, source, task_id, status, created_at, updated_at, "
+    "risk_level, action_hash, bound_target, expires_at, consumed_at"
+)
+
+
 def row_to_task(row: sqlite3.Row) -> TaskRecord:
-    return TaskRecord(**dict(row))
+    data = dict(row)
+    if data.get("plan_status") is None:
+        data["plan_status"] = "unplanned"
+    return TaskRecord(**data)
 
 
 def row_to_project(row: sqlite3.Row) -> ProjectRecord:
@@ -368,6 +593,109 @@ def row_to_project_memory(row: sqlite3.Row) -> ProjectMemoryRecord:
 
 def row_to_approval_request(row: sqlite3.Row) -> ApprovalRequestRecord:
     return ApprovalRequestRecord(**dict(row))
+
+
+def row_to_task_node(row: sqlite3.Row) -> TaskNodeRecord:
+    data = dict(row)
+    depends_on = json.loads(data.pop("depends_on_json") or "[]")
+    return TaskNodeRecord(**data, depends_on=depends_on)
+
+
+def row_to_task_plan(row: sqlite3.Row) -> TaskPlanRecord:
+    return TaskPlanRecord(
+        id=row["id"],
+        task_id=row["task_id"],
+        intent=IntentRecord.model_validate_json(row["intent_json"]),
+        plan_summary=row["plan_summary"],
+        context_manifest=ContextManifest.model_validate_json(row["context_manifest_json"]),
+        capability_gaps=CapabilityGapReport.model_validate_json(row["capability_gaps_json"]),
+        policy_summary=row["policy_summary"],
+        provider=row["provider"],
+        model=row["model"],
+        overall_risk_level=row["overall_risk_level"],
+        created_at=row["created_at"],
+    )
+
+
+def row_to_audit_event(row: sqlite3.Row) -> AuditEventRecord:
+    return AuditEventRecord(
+        id=row["id"],
+        event_type=row["event_type"],
+        actor=row["actor"],
+        task_id=row["task_id"],
+        approval_id=row["approval_id"],
+        risk_level=row["risk_level"],
+        decision=row["decision"],
+        summary=row["summary"],
+        metadata=json.loads(row["metadata_json"] or "{}"),
+        created_at=row["created_at"],
+    )
+
+
+def record_audit_event(
+    connection: sqlite3.Connection,
+    *,
+    event_type: str,
+    actor: str,
+    summary: str,
+    task_id: str | None = None,
+    approval_id: str | None = None,
+    risk_level: RiskLevel | None = None,
+    decision: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> AuditEventRecord:
+    event = AuditEventRecord(
+        id="AUD-" + uuid4().hex[:12].upper(),
+        event_type=event_type,
+        actor=actor,
+        task_id=task_id,
+        approval_id=approval_id,
+        risk_level=risk_level,
+        decision=decision,
+        summary=summary[:500],
+        metadata=metadata or {},
+        created_at=datetime.now(UTC).isoformat(),
+    )
+    connection.execute(
+        """
+        INSERT INTO audit_events
+            (id, event_type, actor, task_id, approval_id, risk_level, decision, summary, metadata_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            event.id,
+            event.event_type,
+            event.actor,
+            event.task_id,
+            event.approval_id,
+            event.risk_level,
+            event.decision,
+            event.summary,
+            json.dumps(event.metadata, separators=(",", ":")),
+            event.created_at,
+        ),
+    )
+    return event
+
+
+def _read_emergency_stop(connection: sqlite3.Connection) -> tuple[bool, str, str | None]:
+    rows = {
+        row["key"]: (row["value"], row["updated_at"])
+        for row in connection.execute(
+            "SELECT key, value, updated_at FROM system_state WHERE key IN ('emergency_stop', 'emergency_stop_reason')"
+        ).fetchall()
+    }
+    flag_value, flag_updated = rows.get("emergency_stop", ("false", None))
+    reason_value, _ = rows.get("emergency_stop_reason", ("", None))
+    return flag_value.lower() == "true", reason_value, flag_updated
+
+
+def _ensure_not_emergency_stopped() -> None:
+    with connect_db() as connection:
+        stopped, reason, _ = _read_emergency_stop(connection)
+    if stopped:
+        detail = f"M.A.R.S is paused by emergency stop. {reason}".strip()
+        raise HTTPException(status_code=423, detail=detail)
 
 
 def row_to_attachment(row: sqlite3.Row) -> TaskAttachmentRecord:
@@ -555,12 +883,139 @@ def list_integrations() -> RegistryStatus:
     )
 
 
+@app.get("/api/v1/system/status", response_model=SystemControlState)
+def get_system_status() -> SystemControlState:
+    with connect_db() as connection:
+        stopped, reason, updated_at = _read_emergency_stop(connection)
+        pending_approvals = int(
+            connection.execute(
+                "SELECT COUNT(*) AS count FROM approval_requests WHERE status = 'pending'"
+            ).fetchone()["count"]
+        )
+        planned_tasks = int(
+            connection.execute(
+                "SELECT COUNT(*) AS count FROM tasks WHERE plan_status = 'planned' AND status != 'cancelled'"
+            ).fetchone()["count"]
+        )
+        queued_tasks = int(
+            connection.execute(
+                "SELECT COUNT(*) AS count FROM tasks WHERE status = 'queued'"
+            ).fetchone()["count"]
+        )
+    return SystemControlState(
+        emergency_stop=stopped,
+        reason=reason,
+        updated_at=updated_at,
+        active_provider=model_gateway.active_provider,
+        active_model=model_gateway.active_model,
+        model_configured=model_gateway.configured,
+        pending_approvals=pending_approvals,
+        planned_tasks=planned_tasks,
+        queued_tasks=queued_tasks,
+    )
+
+
+@app.post("/api/v1/system/emergency-stop", response_model=SystemControlState)
+async def engage_emergency_stop(payload: EmergencyStopRequest) -> SystemControlState:
+    reason = payload.reason.strip() or "Paused by user from M.A.R.S Control Room."
+    now = datetime.now(UTC).isoformat()
+    with connect_db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute(
+            "INSERT INTO system_state (key, value, updated_at) VALUES ('emergency_stop', 'true', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = 'true', updated_at = excluded.updated_at",
+            (now,),
+        )
+        connection.execute(
+            "INSERT INTO system_state (key, value, updated_at) VALUES ('emergency_stop_reason', ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            (reason, now),
+        )
+        audit = record_audit_event(
+            connection,
+            event_type="system.emergency_stop",
+            actor="user",
+            risk_level="R0",
+            decision="paused",
+            summary=f"Emergency stop engaged: {reason}",
+        )
+    await event_hub.broadcast({"type": "system.emergency_stop", "audit": audit.model_dump()})
+    return get_system_status()
+
+
+@app.post("/api/v1/system/resume", response_model=SystemControlState)
+async def resume_system() -> SystemControlState:
+    now = datetime.now(UTC).isoformat()
+    with connect_db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute(
+            "INSERT INTO system_state (key, value, updated_at) VALUES ('emergency_stop', 'false', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = 'false', updated_at = excluded.updated_at",
+            (now,),
+        )
+        connection.execute(
+            "INSERT INTO system_state (key, value, updated_at) VALUES ('emergency_stop_reason', '', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = '', updated_at = excluded.updated_at",
+            (now,),
+        )
+        audit = record_audit_event(
+            connection,
+            event_type="system.resumed",
+            actor="user",
+            risk_level="R0",
+            decision="resumed",
+            summary="M.A.R.S resumed from emergency stop.",
+        )
+    await event_hub.broadcast({"type": "system.resumed", "audit": audit.model_dump()})
+    return get_system_status()
+
+
+@app.get("/api/v1/capabilities/discovery", response_model=CapabilityCatalog)
+def get_capability_discovery(refresh: bool = False) -> CapabilityCatalog:
+    with connect_db() as connection:
+        stopped, _, _ = _read_emergency_stop(connection)
+    return discover_capabilities(
+        model_configured=model_gateway.configured,
+        active_provider=model_gateway.active_provider,
+        active_model=model_gateway.active_model,
+        remote_token_configured=bool(os.getenv("MARS_REMOTE_API_TOKEN", "").strip()),
+        emergency_stop=stopped,
+        force_refresh=refresh,
+    )
+
+
+@app.post("/api/v1/capabilities/gaps", response_model=CapabilityGapReport)
+def check_capability_gaps(payload: CapabilityGapRequest) -> CapabilityGapReport:
+    with connect_db() as connection:
+        stopped, _, _ = _read_emergency_stop(connection)
+    catalog = discover_capabilities(
+        model_configured=model_gateway.configured,
+        active_provider=model_gateway.active_provider,
+        active_model=model_gateway.active_model,
+        remote_token_configured=bool(os.getenv("MARS_REMOTE_API_TOKEN", "").strip()),
+        emergency_stop=stopped,
+    )
+    return analyze_capability_gaps(payload.requirements, catalog)
+
+
+@app.get("/api/v1/audit-events", response_model=list[AuditEventRecord])
+def list_audit_events(limit: int = 100) -> list[AuditEventRecord]:
+    bounded_limit = max(1, min(limit, 200))
+    with connect_db() as connection:
+        rows = connection.execute(
+            "SELECT id, event_type, actor, task_id, approval_id, risk_level, decision, summary, metadata_json, created_at "
+            "FROM audit_events ORDER BY created_at DESC LIMIT ?",
+            (bounded_limit,),
+        ).fetchall()
+    return [row_to_audit_event(row) for row in rows]
+
+
 @app.get("/api/v1/approval-requests", response_model=list[ApprovalRequestRecord])
 def list_approval_requests(limit: int = 100) -> list[ApprovalRequestRecord]:
     bounded_limit = max(1, min(limit, MAX_PENDING_APPROVAL_REQUESTS))
     with connect_db() as connection:
         rows = connection.execute(
-            "SELECT id, title, detail, source, task_id, status, created_at, updated_at FROM approval_requests ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, created_at DESC LIMIT ?",
+            f"SELECT {APPROVAL_COLUMNS} FROM approval_requests ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, created_at DESC LIMIT ?",
             (bounded_limit,),
         ).fetchall()
     return [row_to_approval_request(row) for row in rows]
@@ -657,13 +1112,22 @@ async def create_approval_request(payload: ApprovalRequestCreate, background_tas
             (approval_id, title, payload.detail.strip(), source, payload.task_id, now, now),
         )
         row = connection.execute(
-            "SELECT id, title, detail, source, task_id, status, created_at, updated_at FROM approval_requests WHERE id = ?",
+            f"SELECT {APPROVAL_COLUMNS} FROM approval_requests WHERE id = ?",
             (approval_id,),
         ).fetchone()
         push_tokens = [
             subscription["expo_push_token"]
             for subscription in connection.execute("SELECT expo_push_token FROM push_subscriptions").fetchall()
         ]
+        record_audit_event(
+            connection,
+            event_type="approval.created",
+            actor=source,
+            task_id=payload.task_id,
+            approval_id=approval_id,
+            decision="pending",
+            summary=f"Approval requested: {title}",
+        )
     assert row is not None
     record = row_to_approval_request(row)
     if push_tokens:
@@ -677,21 +1141,43 @@ async def resolve_approval_request(approval_id: str, decision: Literal["approved
     with connect_db() as connection:
         connection.execute("BEGIN IMMEDIATE")
         row = connection.execute(
-            "SELECT id, title, detail, source, task_id, status, created_at, updated_at FROM approval_requests WHERE id = ?",
+            f"SELECT {APPROVAL_COLUMNS} FROM approval_requests WHERE id = ?",
             (approval_id,),
         ).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="Approval request not found.")
         if row["status"] != "pending":
             raise HTTPException(status_code=409, detail="This approval request has already been resolved.")
+        expires_at = row["expires_at"]
+        if expires_at:
+            try:
+                if datetime.fromisoformat(expires_at) <= datetime.now(UTC):
+                    raise HTTPException(status_code=409, detail="This approval request has expired.")
+            except ValueError:
+                pass
         connection.execute(
-            "UPDATE approval_requests SET status = ?, updated_at = ? WHERE id = ?",
-            (decision, updated_at, approval_id),
+            "UPDATE approval_requests SET status = ?, updated_at = ?, consumed_at = ? WHERE id = ?",
+            (decision, updated_at, updated_at, approval_id),
+        )
+        connection.execute(
+            "UPDATE task_nodes SET status = ? WHERE approval_id = ? AND status = 'awaiting_approval'",
+            (decision, approval_id),
         )
         resolved_row = connection.execute(
-            "SELECT id, title, detail, source, task_id, status, created_at, updated_at FROM approval_requests WHERE id = ?",
+            f"SELECT {APPROVAL_COLUMNS} FROM approval_requests WHERE id = ?",
             (approval_id,),
         ).fetchone()
+        record_audit_event(
+            connection,
+            event_type=f"approval.{decision}",
+            actor="user",
+            task_id=row["task_id"],
+            approval_id=approval_id,
+            risk_level=row["risk_level"],
+            decision=decision,
+            summary=f"Approval {decision}: {row['title']}",
+            metadata={"action_hash": row["action_hash"]} if row["action_hash"] else {},
+        )
     assert resolved_row is not None
     record = row_to_approval_request(resolved_row)
     await event_hub.broadcast({"type": "approval.updated", "approval": record.model_dump()})
@@ -735,25 +1221,28 @@ def list_logs(limit: int = 50) -> TaskLogStatus:
     )
 
 
-@app.post("/api/v1/models/generate", response_model=GenerateResponse)
-def generate_text(payload: GenerateRequest) -> GenerateResponse:
-    prompt = payload.prompt.strip()
-    if not prompt:
-        raise HTTPException(status_code=422, detail="Prompt must contain text.")
+def _invoke_model_gateway(
+    *,
+    prompt: str,
+    requested_max_output_tokens: int | None,
+    response_schema: dict[str, Any] | None = None,
+    purpose: Literal["general", "voice"] = "general",
+) -> GenerateResponse:
+    _ensure_not_emergency_stopped()
     request_id = "GEN-" + uuid4().hex[:12].upper()
     created_at = datetime.now(UTC).isoformat()
-    if payload.purpose == "voice" and not model_gateway.voice_configured:
+    if purpose == "voice" and not model_gateway.voice_configured:
         raise HTTPException(
             status_code=503,
             detail="No approved Voice Centre provider is enabled. Configure Gemini or enable the Groq fallback.",
         )
-    if payload.purpose == "general" and not model_gateway.configured:
+    if purpose == "general" and not model_gateway.configured:
         raise HTTPException(
             status_code=503,
             detail="No enabled model provider is configured. Configure Gemini or NVIDIA, or enable a backend fallback.",
         )
 
-    max_output_tokens = model_gateway.output_token_limit(payload.max_output_tokens)
+    max_output_tokens = model_gateway.output_token_limit(requested_max_output_tokens)
     estimated_input_tokens = len(prompt.encode("utf-8"))
     reserved_tokens = estimated_input_tokens + max_output_tokens
     with model_generation_lock:
@@ -770,14 +1259,14 @@ def generate_text(payload: GenerateRequest) -> GenerateResponse:
             )
 
         try:
-            generate = model_gateway.generate_voice if payload.purpose == "voice" else model_gateway.generate
-            result = generate(prompt, max_output_tokens, payload.response_schema)
+            generate = model_gateway.generate_voice if purpose == "voice" else model_gateway.generate
+            result = generate(prompt, max_output_tokens, response_schema)
         except ModelNotConfiguredError as exc:
             raise HTTPException(
                 status_code=503,
                 detail=(
                     "No approved Voice Centre provider is enabled. Configure Gemini or enable the Groq fallback."
-                    if payload.purpose == "voice"
+                    if purpose == "voice"
                     else "No enabled model provider is configured. Configure Gemini or NVIDIA, or enable a backend fallback."
                 ),
             ) from exc
@@ -825,10 +1314,10 @@ def generate_text(payload: GenerateRequest) -> GenerateResponse:
                 ),
             )
         structured_data: Any | None = None
-        if payload.response_schema is not None:
+        if response_schema is not None:
             try:
                 structured_data = json.loads(result.text)
-                Draft202012Validator(payload.response_schema).validate(structured_data)
+                Draft202012Validator(response_schema).validate(structured_data)
             except (json.JSONDecodeError, JsonSchemaValidationError) as exc:
                 raise HTTPException(
                     status_code=502,
@@ -846,12 +1335,54 @@ def generate_text(payload: GenerateRequest) -> GenerateResponse:
     )
 
 
+@app.post("/api/v1/models/generate", response_model=GenerateResponse)
+def generate_text(payload: GenerateRequest) -> GenerateResponse:
+    prompt = payload.prompt.strip()
+    if not prompt:
+        raise HTTPException(status_code=422, detail="Prompt must contain text.")
+    return _invoke_model_gateway(
+        prompt=prompt,
+        requested_max_output_tokens=payload.max_output_tokens,
+        response_schema=payload.response_schema,
+        purpose=payload.purpose,
+    )
+
+
+@app.post("/api/v1/models/probe", response_model=ModelProbeResponse)
+def probe_model_provider() -> ModelProbeResponse:
+    started = time.perf_counter()
+    result = _invoke_model_gateway(
+        prompt="Reply with ok.",
+        requested_max_output_tokens=16,
+        purpose="general",
+    )
+    latency_ms = max(0, int((time.perf_counter() - started) * 1000))
+    with connect_db() as connection:
+        record_audit_event(
+            connection,
+            event_type="model.probe",
+            actor="user",
+            risk_level="R0",
+            decision="ok",
+            summary=f"Model provider connectivity verified ({result.provider} · {result.model} · {latency_ms} ms).",
+            metadata={"provider": result.provider, "model": result.model, "latency_ms": latency_ms},
+        )
+    return ModelProbeResponse(
+        ok=True,
+        provider=result.provider,
+        model=result.model,
+        latency_ms=latency_ms,
+        usage=result.usage,
+        detail=f"Connected to {result.provider} ({result.model}) in {latency_ms} ms.",
+    )
+
+
 @app.get("/api/v1/tasks", response_model=list[TaskRecord])
 def list_tasks(limit: int = 50) -> list[TaskRecord]:
     bounded_limit = max(1, min(limit, 100))
     with connect_db() as connection:
         rows = connection.execute(
-            "SELECT id, title, detail, status, agent, created_at FROM tasks ORDER BY created_at DESC LIMIT ?",
+            f"SELECT {TASK_COLUMNS} FROM tasks ORDER BY created_at DESC LIMIT ?",
             (bounded_limit,),
         ).fetchall()
     return [row_to_task(row) for row in rows]
@@ -1206,12 +1737,467 @@ async def delete_project_file(project_id: str, file_id: str) -> Response:
 def get_task(task_id: str) -> TaskRecord:
     with connect_db() as connection:
         row = connection.execute(
-            "SELECT id, title, detail, status, agent, created_at FROM tasks WHERE id = ?",
+            f"SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Task not found.")
     return row_to_task(row)
+
+
+def _load_opt_in_context(
+    *,
+    project_id: str | None,
+    include_personal_preferences: bool,
+    include_project_memory: bool,
+    include_project_files_metadata: bool,
+) -> tuple[str, ContextManifest]:
+    project_data: dict[str, Any] | None = None
+    project_files: list[dict[str, Any]] = []
+    project_memories: list[str] = []
+    personal_preferences: list[str] = []
+    with connect_db() as connection:
+        if project_id:
+            project_row = connection.execute(
+                "SELECT id, name, description, status, created_at FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()
+            if project_row is None:
+                raise HTTPException(status_code=404, detail="Project not found.")
+            project_data = dict(project_row)
+            if include_project_files_metadata:
+                project_files = [
+                    dict(row)
+                    for row in connection.execute(
+                        "SELECT filename, media_type, size_bytes FROM project_files WHERE project_id = ? ORDER BY created_at DESC LIMIT 30",
+                        (project_id,),
+                    ).fetchall()
+                ]
+            if include_project_memory:
+                project_memories = [
+                    row["text"]
+                    for row in connection.execute(
+                        "SELECT text FROM project_memories WHERE project_id = ? ORDER BY updated_at DESC LIMIT 20",
+                        (project_id,),
+                    ).fetchall()
+                ]
+        if include_personal_preferences:
+            personal_preferences = [
+                row["text"]
+                for row in connection.execute(
+                    "SELECT text FROM personal_memories ORDER BY updated_at DESC LIMIT 20"
+                ).fetchall()
+            ]
+    return build_context_bundle(
+        project=project_data,
+        project_files=project_files,
+        project_memories=project_memories,
+        personal_preferences=personal_preferences,
+        include_project_memory=include_project_memory,
+        include_personal_preferences=include_personal_preferences,
+        include_project_files_metadata=include_project_files_metadata,
+    )
+
+
+def _persist_task_plan(
+    *,
+    connection: sqlite3.Connection,
+    task_id: str,
+    evaluated: Any,
+    context_manifest: ContextManifest,
+    provider: str,
+    model: str,
+    now: str,
+) -> tuple[TaskPlanRecord, list[TaskNodeRecord], list[ApprovalRequestRecord]]:
+    plan_id = "PLAN-" + uuid4().hex[:12].upper()
+    connection.execute(
+        """
+        INSERT INTO task_plans
+            (id, task_id, intent_json, plan_summary, context_manifest_json, capability_gaps_json,
+             policy_summary, provider, model, overall_risk_level, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            plan_id,
+            task_id,
+            evaluated.intent.model_dump_json(),
+            evaluated.plan_summary,
+            context_manifest.model_dump_json(),
+            evaluated.capability_gaps.model_dump_json(),
+            evaluated.policy_summary,
+            provider,
+            model,
+            evaluated.overall_risk_level,
+            now,
+        ),
+    )
+    created_approvals: list[ApprovalRequestRecord] = []
+    node_records: list[TaskNodeRecord] = []
+    for step in evaluated.steps:
+        approval_id: str | None = None
+        if step.policy_decision == "blocked":
+            node_status = "blocked"
+        elif step.requires_approval:
+            node_status = "awaiting_approval"
+            pending_count = connection.execute(
+                "SELECT COUNT(*) AS count FROM approval_requests WHERE status = 'pending'"
+            ).fetchone()["count"]
+            if pending_count >= MAX_PENDING_APPROVAL_REQUESTS:
+                raise HTTPException(status_code=409, detail="The approval inbox is full.")
+            approval_id = "APR-" + uuid4().hex[:12].upper()
+            expires_at = (
+                datetime.now(UTC) + timedelta(hours=step.expires_in_hours or 24)
+            ).isoformat()
+            approval_detail = (
+                f"{step.description}\n\n"
+                f"Target: {step.action_target}\n"
+                f"Risk: {step.risk_level} — {step.policy_reason}"
+            )
+            connection.execute(
+                """
+                INSERT INTO approval_requests
+                    (id, title, detail, source, task_id, status, created_at, updated_at,
+                     risk_level, action_hash, bound_target, expires_at, consumed_at)
+                VALUES (?, ?, ?, 'Policy Engine', ?, 'pending', ?, ?, ?, ?, ?, ?, NULL)
+                """,
+                (
+                    approval_id,
+                    step.title[:160],
+                    approval_detail[:2000],
+                    task_id,
+                    now,
+                    now,
+                    step.risk_level,
+                    step.action_hash,
+                    step.action_target[:240],
+                    expires_at,
+                ),
+            )
+            approval_row = connection.execute(
+                f"SELECT {APPROVAL_COLUMNS} FROM approval_requests WHERE id = ?",
+                (approval_id,),
+            ).fetchone()
+            assert approval_row is not None
+            created_approvals.append(row_to_approval_request(approval_row))
+        else:
+            node_status = "planned"
+
+        node_id = "NODE-" + uuid4().hex[:12].upper()
+        connection.execute(
+            """
+            INSERT INTO task_nodes
+                (id, plan_id, task_id, step_key, position, title, description, agent_role,
+                 required_capability, depends_on_json, risk_level, policy_decision, policy_reason,
+                 action_target, verification_criteria, capability_status, status, approval_id,
+                 action_hash, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                node_id,
+                plan_id,
+                task_id,
+                step.step_key,
+                step.position,
+                step.title,
+                step.description,
+                step.agent_role,
+                step.required_capability,
+                json.dumps(step.depends_on, separators=(",", ":")),
+                step.risk_level,
+                step.policy_decision,
+                step.policy_reason,
+                step.action_target,
+                step.verification_criteria,
+                step.capability_status,
+                node_status,
+                approval_id,
+                step.action_hash,
+                now,
+            ),
+        )
+        node_records.append(
+            TaskNodeRecord(
+                id=node_id,
+                plan_id=plan_id,
+                task_id=task_id,
+                step_key=step.step_key,
+                position=step.position,
+                title=step.title,
+                description=step.description,
+                agent_role=step.agent_role,
+                required_capability=step.required_capability,
+                depends_on=step.depends_on,
+                risk_level=step.risk_level,
+                policy_decision=step.policy_decision,
+                policy_reason=step.policy_reason,
+                action_target=step.action_target,
+                verification_criteria=step.verification_criteria,
+                capability_status=step.capability_status,
+                status=node_status,
+                approval_id=approval_id,
+                action_hash=step.action_hash,
+                created_at=now,
+            )
+        )
+
+    plan_record = TaskPlanRecord(
+        id=plan_id,
+        task_id=task_id,
+        intent=evaluated.intent,
+        plan_summary=evaluated.plan_summary,
+        context_manifest=context_manifest,
+        capability_gaps=evaluated.capability_gaps,
+        policy_summary=evaluated.policy_summary,
+        provider=provider,
+        model=model,
+        overall_risk_level=evaluated.overall_risk_level,
+        created_at=now,
+    )
+    return plan_record, node_records, created_approvals
+
+
+def _run_supervisor_planning(
+    *,
+    task_id: str,
+    objective: str,
+    project_id: str | None,
+    include_personal_preferences: bool,
+    include_project_memory: bool,
+    include_project_files_metadata: bool,
+) -> tuple[Any, ContextManifest, GenerateResponse]:
+    context_text, context_manifest = _load_opt_in_context(
+        project_id=project_id,
+        include_personal_preferences=include_personal_preferences,
+        include_project_memory=include_project_memory,
+        include_project_files_metadata=include_project_files_metadata,
+    )
+    catalog = discover_capabilities(
+        model_configured=model_gateway.configured,
+        active_provider=model_gateway.active_provider,
+        active_model=model_gateway.active_model,
+        remote_token_configured=bool(os.getenv("MARS_REMOTE_API_TOKEN", "").strip()),
+        emergency_stop=False,
+    )
+    prompt = build_supervisor_prompt(
+        objective=objective,
+        context_text=context_text,
+        catalog=catalog,
+    )
+    generation = _invoke_model_gateway(
+        prompt=prompt,
+        requested_max_output_tokens=min(model_gateway.max_output_tokens, 2048),
+        response_schema=SUPERVISOR_OUTPUT_SCHEMA,
+        purpose="general",
+    )
+    try:
+        draft = SupervisorPlanDraft.model_validate(generation.structured_data)
+        evaluated = evaluate_and_finalize_plan(task_id=task_id, draft=draft, catalog=catalog)
+    except (PydanticValidationError, PlanValidationError) as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Generated plan could not be validated: {exc}",
+        ) from exc
+    return evaluated, context_manifest, generation
+
+
+@app.post("/api/v1/tasks/plan", response_model=TaskPlanDetail, status_code=201)
+async def create_and_plan_task(
+    payload: TaskPlanRequest, background_tasks: BackgroundTasks
+) -> TaskPlanDetail:
+    objective = payload.objective.strip()
+    if not objective:
+        raise HTTPException(status_code=422, detail="Objective must contain text.")
+    _ensure_not_emergency_stopped()
+    task_id = "TASK-" + uuid4().hex[:8].upper()
+    evaluated, context_manifest, generation = _run_supervisor_planning(
+        task_id=task_id,
+        objective=objective,
+        project_id=payload.project_id,
+        include_personal_preferences=payload.include_personal_preferences,
+        include_project_memory=payload.include_project_memory,
+        include_project_files_metadata=payload.include_project_files_metadata,
+    )
+    now = datetime.now(UTC).isoformat()
+    detail_text = f"Planned ({len(evaluated.steps)} steps · {evaluated.overall_risk_level}). Execution services are not connected yet."
+    with connect_db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute(
+            """
+            INSERT INTO tasks
+                (id, title, detail, status, agent, created_at, project_id, plan_status, risk_level, interaction_type)
+            VALUES (?, ?, ?, 'queued', 'Supervisor (plan only)', ?, ?, 'planned', ?, ?)
+            """,
+            (
+                task_id,
+                objective,
+                detail_text,
+                now,
+                payload.project_id,
+                evaluated.overall_risk_level,
+                evaluated.intent.interaction_type,
+            ),
+        )
+        plan_record, node_records, created_approvals = _persist_task_plan(
+            connection=connection,
+            task_id=task_id,
+            evaluated=evaluated,
+            context_manifest=context_manifest,
+            provider=generation.provider,
+            model=generation.model,
+            now=now,
+        )
+        record_audit_event(
+            connection,
+            event_type="task.planned",
+            actor="supervisor",
+            task_id=task_id,
+            risk_level=evaluated.overall_risk_level,
+            decision="planned",
+            summary=f"Planned {len(node_records)} steps for {task_id} ({evaluated.intent.interaction_type}, {evaluated.overall_risk_level}).",
+            metadata={
+                "provider": generation.provider,
+                "model": generation.model,
+                "approvals_created": len(created_approvals),
+                "context_items": len(context_manifest.items),
+            },
+        )
+        push_tokens = [
+            subscription["expo_push_token"]
+            for subscription in connection.execute("SELECT expo_push_token FROM push_subscriptions").fetchall()
+        ]
+        task_row = connection.execute(f"SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    assert task_row is not None
+    task_record = row_to_task(task_row)
+    if created_approvals and push_tokens:
+        background_tasks.add_task(send_approval_push_notifications, push_tokens)
+    await event_hub.broadcast({"type": "task.created", "task": task_record.model_dump()})
+    await event_hub.broadcast({"type": "task.planned", "task_id": task_id, "plan_id": plan_record.id})
+    for approval in created_approvals:
+        await event_hub.broadcast({"type": "approval.created", "approval": approval.model_dump()})
+    return TaskPlanDetail(
+        task=task_record,
+        plan=plan_record,
+        nodes=node_records,
+        approvals_created=created_approvals,
+    )
+
+
+@app.post("/api/v1/tasks/{task_id}/plan", response_model=TaskPlanDetail)
+async def plan_existing_task(
+    task_id: str, payload: ExistingTaskPlanRequest, background_tasks: BackgroundTasks
+) -> TaskPlanDetail:
+    _ensure_not_emergency_stopped()
+    with connect_db() as connection:
+        row = connection.execute(f"SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    existing = row_to_task(row)
+    if existing.status != "queued":
+        raise HTTPException(status_code=409, detail="Only queued tasks can be planned.")
+    if existing.plan_status == "planned":
+        raise HTTPException(status_code=409, detail="This task already has a plan.")
+
+    effective_project_id = payload.project_id or existing.project_id
+    evaluated, context_manifest, generation = _run_supervisor_planning(
+        task_id=task_id,
+        objective=existing.title,
+        project_id=effective_project_id,
+        include_personal_preferences=payload.include_personal_preferences,
+        include_project_memory=payload.include_project_memory,
+        include_project_files_metadata=payload.include_project_files_metadata,
+    )
+    now = datetime.now(UTC).isoformat()
+    detail_text = f"Planned ({len(evaluated.steps)} steps · {evaluated.overall_risk_level}). Execution services are not connected yet."
+    with connect_db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        check_row = connection.execute(
+            "SELECT status, plan_status FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        if check_row is None:
+            raise HTTPException(status_code=404, detail="Task not found.")
+        if check_row["status"] != "queued":
+            raise HTTPException(status_code=409, detail="Only queued tasks can be planned.")
+        if check_row["plan_status"] == "planned":
+            raise HTTPException(status_code=409, detail="This task already has a plan.")
+        plan_record, node_records, created_approvals = _persist_task_plan(
+            connection=connection,
+            task_id=task_id,
+            evaluated=evaluated,
+            context_manifest=context_manifest,
+            provider=generation.provider,
+            model=generation.model,
+            now=now,
+        )
+        connection.execute(
+            """
+            UPDATE tasks
+            SET detail = ?, agent = 'Supervisor (plan only)', project_id = ?, plan_status = 'planned',
+                risk_level = ?, interaction_type = ?
+            WHERE id = ?
+            """,
+            (
+                detail_text,
+                effective_project_id,
+                evaluated.overall_risk_level,
+                evaluated.intent.interaction_type,
+                task_id,
+            ),
+        )
+        record_audit_event(
+            connection,
+            event_type="task.planned",
+            actor="supervisor",
+            task_id=task_id,
+            risk_level=evaluated.overall_risk_level,
+            decision="planned",
+            summary=f"Planned {len(node_records)} steps for {task_id} ({evaluated.intent.interaction_type}, {evaluated.overall_risk_level}).",
+            metadata={
+                "provider": generation.provider,
+                "model": generation.model,
+                "approvals_created": len(created_approvals),
+            },
+        )
+        push_tokens = [
+            subscription["expo_push_token"]
+            for subscription in connection.execute("SELECT expo_push_token FROM push_subscriptions").fetchall()
+        ]
+        updated_row = connection.execute(f"SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    assert updated_row is not None
+    task_record = row_to_task(updated_row)
+    if created_approvals and push_tokens:
+        background_tasks.add_task(send_approval_push_notifications, push_tokens)
+    await event_hub.broadcast({"type": "task.planned", "task_id": task_id, "plan_id": plan_record.id})
+    await event_hub.broadcast({"type": "task.updated", "task": task_record.model_dump()})
+    for approval in created_approvals:
+        await event_hub.broadcast({"type": "approval.created", "approval": approval.model_dump()})
+    return TaskPlanDetail(
+        task=task_record,
+        plan=plan_record,
+        nodes=node_records,
+        approvals_created=created_approvals,
+    )
+
+
+@app.get("/api/v1/tasks/{task_id}/plan", response_model=TaskPlanDetail)
+def get_task_plan(task_id: str) -> TaskPlanDetail:
+    with connect_db() as connection:
+        task_row = connection.execute(f"SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if task_row is None:
+            raise HTTPException(status_code=404, detail="Task not found.")
+        plan_row = connection.execute(
+            "SELECT * FROM task_plans WHERE task_id = ?", (task_id,)
+        ).fetchone()
+        if plan_row is None:
+            raise HTTPException(status_code=404, detail="No plan has been generated for this task.")
+        node_rows = connection.execute(
+            "SELECT * FROM task_nodes WHERE task_id = ? ORDER BY position ASC", (task_id,)
+        ).fetchall()
+    return TaskPlanDetail(
+        task=row_to_task(task_row),
+        plan=row_to_task_plan(plan_row),
+        nodes=[row_to_task_node(row) for row in node_rows],
+        approvals_created=[],
+    )
 
 
 @app.get("/api/v1/tasks/{task_id}/attachments", response_model=list[TaskAttachmentRecord])
@@ -1299,24 +2285,99 @@ async def upload_task_attachment(task_id: str, file: UploadFile = File(...)) -> 
     return record
 
 
+@app.get("/api/v1/tasks/{task_id}/attachments/{attachment_id}/download")
+def download_task_attachment(task_id: str, attachment_id: str) -> FileResponse:
+    with connect_db() as connection:
+        row = connection.execute(
+            "SELECT storage_key, filename, media_type FROM task_attachments WHERE task_id = ? AND id = ?",
+            (task_id, attachment_id),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Task attachment not found.")
+    data_root = DATA_DIR.resolve()
+    stored_path = (DATA_DIR / row["storage_key"]).resolve()
+    try:
+        stored_path.relative_to(data_root)
+    except ValueError as exc:
+        raise HTTPException(status_code=500, detail="Attachment storage path is invalid.") from exc
+    if not stored_path.is_file():
+        raise HTTPException(status_code=404, detail="Task attachment is missing from local storage.")
+    return FileResponse(stored_path, media_type=row["media_type"], filename=row["filename"])
+
+
+@app.delete("/api/v1/tasks/{task_id}/attachments/{attachment_id}", status_code=204)
+async def delete_task_attachment(task_id: str, attachment_id: str) -> Response:
+    with connect_db() as connection:
+        row = connection.execute(
+            "SELECT storage_key FROM task_attachments WHERE task_id = ? AND id = ?",
+            (task_id, attachment_id),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Task attachment not found.")
+        data_root = DATA_DIR.resolve()
+        stored_path = (DATA_DIR / row["storage_key"]).resolve()
+        try:
+            stored_path.relative_to(data_root)
+        except ValueError as exc:
+            raise HTTPException(status_code=500, detail="Attachment storage path is invalid.") from exc
+        stored_path.unlink(missing_ok=True)
+        connection.execute(
+            "DELETE FROM task_attachments WHERE task_id = ? AND id = ?", (task_id, attachment_id)
+        )
+    await event_hub.broadcast({"type": "task.attachments.updated", "task_id": task_id})
+    return Response(status_code=204)
+
+
 @app.post("/api/v1/tasks", response_model=TaskRecord, status_code=201)
 async def create_task(payload: TaskCreate) -> TaskRecord:
     objective = payload.objective.strip()
     if not objective:
         raise HTTPException(status_code=422, detail="Objective must contain text.")
 
-    task = TaskRecord(
-        id="TASK-" + uuid4().hex[:8].upper(),
-        title=objective,
-        detail="Saved locally. The execution engine is not connected in this phase.",
-        status="queued",
-        agent="Not assigned",
-        created_at=datetime.now(UTC).isoformat(),
-    )
     with connect_db() as connection:
+        if payload.project_id is not None:
+            project = connection.execute(
+                "SELECT id FROM projects WHERE id = ?", (payload.project_id,)
+            ).fetchone()
+            if project is None:
+                raise HTTPException(status_code=404, detail="Project not found.")
+        task = TaskRecord(
+            id="TASK-" + uuid4().hex[:8].upper(),
+            title=objective,
+            detail="Saved locally. The execution engine is not connected in this phase.",
+            status="queued",
+            agent="Not assigned",
+            created_at=datetime.now(UTC).isoformat(),
+            project_id=payload.project_id,
+            plan_status="unplanned",
+        )
         connection.execute(
-            "INSERT INTO tasks (id, title, detail, status, agent, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (task.id, task.title, task.detail, task.status, task.agent, task.created_at),
+            """
+            INSERT INTO tasks
+                (id, title, detail, status, agent, created_at, project_id, plan_status, risk_level, interaction_type)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                task.id,
+                task.title,
+                task.detail,
+                task.status,
+                task.agent,
+                task.created_at,
+                task.project_id,
+                task.plan_status,
+                task.risk_level,
+                task.interaction_type,
+            ),
+        )
+        record_audit_event(
+            connection,
+            event_type="task.created",
+            actor="user",
+            task_id=task.id,
+            risk_level="R0",
+            decision="queued",
+            summary=f"Task saved locally: {task.id}",
         )
     await event_hub.broadcast({"type": "task.created", "task": task.model_dump()})
     return task
@@ -1327,7 +2388,7 @@ async def cancel_task(task_id: str) -> TaskRecord:
     with connect_db() as connection:
         connection.execute("BEGIN IMMEDIATE")
         row = connection.execute(
-            "SELECT id, title, detail, status, agent, created_at FROM tasks WHERE id = ?",
+            f"SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
         if row is None:
@@ -1344,8 +2405,20 @@ async def cancel_task(task_id: str) -> TaskRecord:
             "UPDATE tasks SET status = ?, detail = ? WHERE id = ? AND status = ?",
             ("cancelled", updated_detail, task_id, "queued"),
         )
+        connection.execute(
+            "UPDATE task_nodes SET status = 'cancelled' WHERE task_id = ? AND status IN ('planned', 'awaiting_approval')",
+            (task_id,),
+        )
+        record_audit_event(
+            connection,
+            event_type="task.cancelled",
+            actor="user",
+            task_id=task_id,
+            decision="cancelled",
+            summary=f"Task cancelled before execution: {task_id}",
+        )
         updated_row = connection.execute(
-            "SELECT id, title, detail, status, agent, created_at FROM tasks WHERE id = ?",
+            f"SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
 
