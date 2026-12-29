@@ -190,10 +190,248 @@ export type ApiTaskNode = {
   action_target: string
   verification_criteria: string
   capability_status: string
-  status: 'planned' | 'awaiting_approval' | 'blocked' | 'approved' | 'rejected' | 'cancelled'
+  status: 'planned' | 'awaiting_approval' | 'blocked' | 'approved' | 'rejected' | 'running' | 'completed' | 'failed' | 'cancelled'
   approval_id: string | null
   action_hash: string
+  output_text?: string | null
   created_at: string
+}
+
+export type ApiToolDefinition = {
+  name: string
+  connector_id: string
+  description: string
+  risk_level: RiskLevel
+  input_schema: Record<string, unknown>
+  source: 'builtin' | 'mcp'
+  enabled: boolean
+}
+
+export type ApiToolCall = {
+  id: string
+  tool_name: string
+  connector_id: string
+  task_id: string | null
+  approval_id: string | null
+  actor: string
+  risk_level: RiskLevel
+  status: 'succeeded' | 'failed' | 'blocked' | 'approval_required'
+  action_hash: string
+  arguments_summary: string
+  output_summary: string
+  error: string | null
+  duration_ms: number
+  created_at: string
+}
+
+export type ApiExtensionCatalogEntry = {
+  id: string
+  name: string
+  binary: string | null
+  official_url: string
+  license: string
+  cost: string
+  disk_estimate_mb: number
+  install_command: string
+  uninstall_command: string
+  security_notes: string
+  capabilities_added: string[]
+  installed_locally: boolean
+}
+
+export type ApiExtensionProposal = {
+  id: string
+  extension_id: string
+  name: string
+  official_url: string
+  license: string
+  cost: string
+  disk_estimate_mb: number
+  install_command: string
+  uninstall_command: string
+  security_notes: string
+  status: 'proposed' | 'approved' | 'installed_verified' | 'rejected' | 'removed'
+  approval_id: string | null
+  detected_version: string | null
+  created_at: string
+  updated_at: string
+}
+
+export type ApiConnectorInfo = {
+  id: string
+  name: string
+  category: string
+  status: string
+  risk_level: RiskLevel
+  auth_state: string
+  scopes: string[]
+  tools: string[]
+  health: string
+  version: string
+  detail: string
+}
+
+export type ApiMcpServer = {
+  id: string
+  name: string
+  command: string
+  args: string[]
+  default_risk_level: RiskLevel
+  enabled: boolean
+  status: string
+  tools_count: number
+  last_error: string | null
+  last_synced_at: string | null
+  created_at: string
+}
+
+export type ApiAgentManifest = {
+  id: string
+  name: string
+  version: string
+  role: string
+  description: string
+  accepted_tasks: string[]
+  allowed_tools: string[]
+  model_profile: 'fast' | 'reasoning' | 'multimodal'
+  max_risk_autonomous: RiskLevel
+  timeout_seconds: number
+  max_iterations: number
+  health: 'ready' | 'partial' | 'not_connected'
+}
+
+export type ApiCodingAdapter = {
+  id: string
+  name: string
+  binary: string
+  installed: boolean
+  isolation: string
+  methods: string[]
+}
+
+export type ApiCodingWorkspace = {
+  id: string
+  task_id: string | null
+  adapter: string
+  branch: string
+  worktree_path: string
+  prompt: string
+  status: string
+  created_at: string
+}
+
+export type ApiAgentRun = {
+  id: string
+  task_id: string
+  node_id: string | null
+  agent_id: string
+  status: string
+  summary: string
+  output: string
+  verification_passed: boolean
+  duration_ms: number
+  created_at: string
+  finished_at: string | null
+}
+
+export type ApiResearchSource = {
+  id: string
+  finding_id: string
+  source_type: string
+  title: string
+  authors: string
+  url: string
+  identifier: string
+  published: string
+  snippet: string
+  credibility: string
+}
+
+export type ApiResearchFinding = {
+  id: string
+  project_id: string | null
+  query: string
+  title: string
+  summary_markdown: string
+  verified_citations: string[]
+  unverified_citations: string[]
+  provider: string
+  model: string
+  sources: ApiResearchSource[]
+  created_at: string
+}
+
+export type ApiCreativeBrief = {
+  id: string
+  project_id: string | null
+  title: string
+  brief: {
+    title?: string
+    concept_summary?: string
+    design_principles?: string[]
+    palette?: string[]
+    typography?: string
+    deliverables?: string[]
+    storyboard_steps?: string[]
+  }
+  asset_id: string | null
+  asset_filename: string | null
+  provider: string
+  model: string
+  created_at: string
+}
+
+export type ApiGeneratedAsset = {
+  id: string
+  project_id: string | null
+  kind: string
+  filename: string
+  media_type: string
+  size_bytes: number
+  description: string
+  created_at: string
+}
+
+export type ApiVoiceOption = {
+  name: string
+  locale: string
+  is_british: boolean
+  is_recommended: boolean
+}
+
+export type ApiVoiceCatalog = {
+  engine: 'macos_say' | 'browser_only'
+  available: boolean
+  recommended_voice: string | null
+  recommended_locale: string
+  default_rate_wpm: number
+  default_pitch: number
+  persona: 'jarvis' | 'neutral'
+  voices: ApiVoiceOption[]
+  note: string
+}
+
+export type ApiMorningBriefing = {
+  generated_at: string
+  provider: string
+  spoken_text: string
+  facts: {
+    queued_tasks: number
+    planned_tasks: number
+    pending_approvals: number
+    active_projects: number
+  }
+}
+
+export type ApiMetrics = {
+  generated_at: string
+  tasks: { total: number; by_status: Record<string, number>; completion_rate: number }
+  nodes: Record<string, number>
+  agent_runs: { total: number; succeeded: number; failed: number; avg_duration_ms: number }
+  tool_calls: { total: number; succeeded: number; blocked: number; failed: number; success_rate: number; avg_duration_ms: number }
+  approvals: Record<string, number>
+  knowledge: { research_reports: number; creative_briefs: number; generated_assets: number }
+  model_usage_today: Array<{ provider: string; requests: number; total_tokens: number }>
 }
 
 export type ApiTaskPlanRecord = {
@@ -477,13 +715,17 @@ export async function deleteMarsMemory(memoryId: string) {
 export function generateMarsResponse(
   message: string,
   history: Array<{ role: 'user' | 'assistant'; text: string }>,
+  persona: 'jarvis' | 'neutral' = 'jarvis',
 ) {
   const recentTurns = history.slice(-8).map((turn) => {
     const label = turn.role === 'assistant' ? 'M.A.R.S' : 'User'
     return `${label}: ${turn.text.slice(0, 1000)}`
   })
+  const systemPrompt = persona === 'jarvis'
+    ? 'You are M.A.R.S, a calm, composed, articulate personal AI assistant inspired by a classic British engineering butler. Speak clearly, politely, and concisely—dry understated competence, never theatrical slang, never overly wordy. You have no execution tools in this conversation unless explicitly invoked via the Tool Broker. Never claim that you performed an external action, changed a file, or executed a task. State limitations plainly when a capability is disconnected.'
+    : 'You are M.A.R.S, a helpful personal AI assistant. Reply naturally and concisely. You have no tools in this conversation. Never claim that you performed an external action, changed a file, or executed a task. Explain when a request needs a capability that is not connected.'
   const prompt = [
-    'You are M.A.R.S, a helpful personal AI assistant. Reply naturally and concisely. You have no tools in this conversation. Never claim that you performed an external action, changed a file, or executed a task. Explain when a request needs a capability that is not connected.',
+    systemPrompt,
     recentTurns.length ? `Recent conversation:\n${recentTurns.join('\n')}` : '',
     `Current user message:\n${message.slice(0, 3000)}`,
   ].filter(Boolean).join('\n\n')
@@ -491,6 +733,155 @@ export function generateMarsResponse(
     method: 'POST',
     body: JSON.stringify({ prompt, max_output_tokens: 512, purpose: 'voice' }),
   })
+}
+
+export function executeMarsTask(taskId: string) {
+  return apiFetch<{ task_id: string; status: string; detail: string; executed_steps: number; paused: boolean; has_blocked: boolean; failed: boolean }>(
+    `/api/v1/tasks/${encodeURIComponent(taskId)}/execute`,
+    { method: 'POST' },
+  )
+}
+
+export function getMarsAgentRuns(taskId?: string) {
+  const qs = taskId ? `?task_id=${encodeURIComponent(taskId)}` : ''
+  return apiFetch<ApiAgentRun[]>(`/api/v1/agent-runs${qs}`)
+}
+
+export function getMarsAgentManifests() {
+  return apiFetch<ApiAgentManifest[]>('/api/v1/agents/manifests')
+}
+
+export function getMarsCodingAdapters() {
+  return apiFetch<ApiCodingAdapter[]>('/api/v1/agents/coding-adapters')
+}
+
+export function getMarsCodingWorkspaces() {
+  return apiFetch<ApiCodingWorkspace[]>('/api/v1/coding-workspaces')
+}
+
+export function createMarsCodingWorkspace(prompt: string, adapter = 'development_agent') {
+  return apiFetch<ApiCodingWorkspace>('/api/v1/coding-workspaces', {
+    method: 'POST',
+    body: JSON.stringify({ prompt, adapter }),
+  })
+}
+
+export function deleteMarsCodingWorkspace(workspaceId: string) {
+  return apiFetch<void>(`/api/v1/coding-workspaces/${encodeURIComponent(workspaceId)}`, { method: 'DELETE' })
+}
+
+export function getMarsTools() {
+  return apiFetch<ApiToolDefinition[]>('/api/v1/tools')
+}
+
+export function getMarsToolCalls(limit = 30) {
+  return apiFetch<ApiToolCall[]>(`/api/v1/tool-calls?limit=${limit}`)
+}
+
+export function getMarsExtensionCatalog() {
+  return apiFetch<ApiExtensionCatalogEntry[]>('/api/v1/extensions/catalog')
+}
+
+export function getMarsExtensionProposals() {
+  return apiFetch<ApiExtensionProposal[]>('/api/v1/extensions/proposals')
+}
+
+export function proposeMarsExtension(extensionId: string) {
+  return apiFetch<ApiExtensionProposal>('/api/v1/extensions/propose', {
+    method: 'POST',
+    body: JSON.stringify({ extension_id: extensionId }),
+  })
+}
+
+export function verifyMarsExtensionProposal(proposalId: string) {
+  return apiFetch<ApiExtensionProposal>(`/api/v1/extensions/proposals/${encodeURIComponent(proposalId)}/verify`, { method: 'POST' })
+}
+
+export function removeMarsExtensionProposal(proposalId: string) {
+  return apiFetch<ApiExtensionProposal>(`/api/v1/extensions/proposals/${encodeURIComponent(proposalId)}/remove`, { method: 'POST' })
+}
+
+export function getMarsIntegrationRegistry() {
+  return apiFetch<ApiConnectorInfo[]>('/api/v1/integrations/registry')
+}
+
+export function getMarsMcpServers() {
+  return apiFetch<ApiMcpServer[]>('/api/v1/mcp/servers')
+}
+
+export function registerMarsMcpServer(payload: { name: string; command: string; args: string[]; default_risk_level: RiskLevel }) {
+  return apiFetch<ApiMcpServer>('/api/v1/mcp/servers', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function syncMarsMcpServer(serverId: string) {
+  return apiFetch<ApiMcpServer>(`/api/v1/mcp/servers/${encodeURIComponent(serverId)}/sync`, { method: 'POST' })
+}
+
+export function deleteMarsMcpServer(serverId: string) {
+  return apiFetch<void>(`/api/v1/mcp/servers/${encodeURIComponent(serverId)}`, { method: 'DELETE' })
+}
+
+export function getMarsResearchReports() {
+  return apiFetch<ApiResearchFinding[]>('/api/v1/research')
+}
+
+export function createMarsResearchReport(query: string, projectId?: string | null) {
+  return apiFetch<ApiResearchFinding>('/api/v1/research', {
+    method: 'POST',
+    body: JSON.stringify({ query, project_id: projectId || null }),
+  })
+}
+
+export function getMarsCreativeBriefs() {
+  return apiFetch<ApiCreativeBrief[]>('/api/v1/creative/briefs')
+}
+
+export function createMarsCreativeBrief(prompt: string, projectId?: string | null, includePrefs = false) {
+  return apiFetch<ApiCreativeBrief>('/api/v1/creative/briefs', {
+    method: 'POST',
+    body: JSON.stringify({ prompt, project_id: projectId || null, include_personal_preferences: includePrefs, generate_svg_concept: true }),
+  })
+}
+
+export function getMarsAssets() {
+  return apiFetch<ApiGeneratedAsset[]>('/api/v1/assets')
+}
+
+export function getMarsAssetUrl(assetId: string) {
+  return `${apiBaseUrl}/api/v1/assets/${encodeURIComponent(assetId)}/download`
+}
+
+export function searchMarsKnowledge(query: string) {
+  return apiFetch<{ query: string; results: Array<{ doc_id: string; kind: string; project_id: string; title: string; snippet: string }> }>(
+    `/api/v1/search?q=${encodeURIComponent(query)}`,
+  )
+}
+
+export function getMarsVoiceCatalog() {
+  return apiFetch<ApiVoiceCatalog>('/api/v1/voice/voices')
+}
+
+export async function synthesizeMarsJarvisAudio(text: string, voice?: string | null, rateWpm = 178): Promise<Blob> {
+  const response = await fetch(`${apiBaseUrl}/api/v1/voice/speak`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text, voice: voice || null, rate_wpm: rateWpm }),
+  })
+  if (!response.ok) {
+    throw new Error('Speech synthesis failed (' + response.status + ')')
+  }
+  return response.blob()
+}
+
+export function getMarsMorningBriefing() {
+  return apiFetch<ApiMorningBriefing>('/api/v1/briefing', { method: 'POST' })
+}
+
+export function getMarsMetrics() {
+  return apiFetch<ApiMetrics>('/api/v1/metrics')
 }
 
 export function createMarsTask(objective: string, projectId?: string | null) {
