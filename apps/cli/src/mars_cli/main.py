@@ -15,12 +15,22 @@ agent_app = typer.Typer(help="Inspect registered M.A.R.S agents.")
 capability_app = typer.Typer(help="Inspect available M.A.R.S capabilities.")
 integration_app = typer.Typer(help="Inspect connected application integrations.")
 approval_app = typer.Typer(help="Inspect pending user approvals.")
+tools_app = typer.Typer(help="Inspect and invoke Tool Broker tools.")
+extension_app = typer.Typer(help="Manage verified extension proposals.")
+mcp_app = typer.Typer(help="Manage isolated MCP stdio servers.")
+research_app = typer.Typer(help="Run and inspect Research Intelligence reports.")
+voice_app = typer.Typer(help="Inspect and test M.A.R.S JARVIS-style voice.")
 app.add_typer(task_app, name="task")
 app.add_typer(models_app, name="models")
 app.add_typer(agent_app, name="agent")
 app.add_typer(capability_app, name="capability")
 app.add_typer(integration_app, name="integration")
 app.add_typer(approval_app, name="approval")
+app.add_typer(tools_app, name="tools")
+app.add_typer(extension_app, name="extension")
+app.add_typer(mcp_app, name="mcp")
+app.add_typer(research_app, name="research")
+app.add_typer(voice_app, name="voice")
 console = Console()
 
 
@@ -397,6 +407,148 @@ def plan_task(
     approvals = detail.get("approvals_created", [])
     if approvals:
         console.print(f"[yellow]{len(approvals)} approval request(s) queued in the approval inbox.[/yellow]")
+
+
+@task_app.command("execute")
+def execute_task(ctx: typer.Context, task_id: str) -> None:
+    """Run or resume a planned task DAG via specialist agents and the Tool Broker."""
+    encoded_id = quote(task_id, safe="")
+    result = request(ctx, "POST", f"/api/v1/tasks/{encoded_id}/execute", timeout=120).json()
+    console.print(f"[green]{result['status'].upper()}[/green] {result['task_id']}: {result['detail']}")
+
+
+@agent_app.command("manifests")
+def list_agent_manifests(ctx: typer.Context) -> None:
+    """Show all specialist agent manifests and allowed tool boundaries."""
+    manifests = request(ctx, "GET", "/api/v1/agents/manifests").json()
+    table = Table(title="M.A.R.S specialist agents")
+    table.add_column("ID", style="dim")
+    table.add_column("Name")
+    table.add_column("Role")
+    table.add_column("Max Auto Risk")
+    table.add_column("Health")
+    for item in manifests:
+        table.add_row(item["id"], item["name"], item["role"], item["max_risk_autonomous"], item["health"])
+    console.print(table)
+
+
+@tools_app.command("list")
+def list_tools(ctx: typer.Context) -> None:
+    """List tools registered in the policy-enforced Tool Broker."""
+    tools = request(ctx, "GET", "/api/v1/tools").json()
+    table = Table(title="M.A.R.S Tool Broker")
+    table.add_column("Tool")
+    table.add_column("Connector")
+    table.add_column("Risk")
+    table.add_column("Source")
+    table.add_column("Description", max_width=52)
+    for item in tools:
+        table.add_row(item["name"], item["connector_id"], item["risk_level"], item["source"], item["description"])
+    console.print(table)
+
+
+@extension_app.command("list")
+def list_extensions(ctx: typer.Context) -> None:
+    """Show verified open-source extension catalog and proposals."""
+    items = request(ctx, "GET", "/api/v1/extensions/catalog").json()
+    table = Table(title="Verified extensions")
+    table.add_column("ID", style="dim")
+    table.add_column("Name")
+    table.add_column("License")
+    table.add_column("Installed")
+    table.add_column("Install command", max_width=44)
+    for item in items:
+        table.add_row(item["id"], item["name"], item["license"], "yes" if item["installed_locally"] else "no", item["install_command"])
+    console.print(table)
+
+
+@mcp_app.command("list")
+def list_mcp_servers(ctx: typer.Context) -> None:
+    """List registered isolated MCP stdio servers."""
+    servers = request(ctx, "GET", "/api/v1/mcp/servers").json()
+    if not servers:
+        console.print("No MCP servers registered yet.")
+        return
+    table = Table(title="MCP servers")
+    table.add_column("ID", style="dim")
+    table.add_column("Name")
+    table.add_column("Status")
+    table.add_column("Tools")
+    table.add_column("Risk")
+    for s in servers:
+        table.add_row(s["id"], s["name"], s["status"], str(s["tools_count"]), s["default_risk_level"])
+    console.print(table)
+
+
+@research_app.command("run")
+def run_research(ctx: typer.Context, query: str) -> None:
+    """Run an academic research query (arXiv + Crossref) with citation verification."""
+    finding = request(ctx, "POST", "/api/v1/research", json={"query": query}, timeout=60).json()
+    console.print(f"[green]Saved[/green] {finding['id']}: {finding['title']}")
+    console.print(f"Sources: {len(finding['sources'])} · Verified citations: {len(finding['verified_citations'])} · Unverified: {len(finding['unverified_citations'])}")
+    console.print(finding["summary_markdown"][:1200])
+
+
+@app.command("search")
+def search_fts(ctx: typer.Context, query: str) -> None:
+    """Search memories, research reports, and creative briefs using SQLite FTS5."""
+    from urllib.parse import quote as _quote
+
+    payload = request(ctx, "GET", f"/api/v1/search?q={_quote(query)}").json()
+    results = payload.get("results", [])
+    if not results:
+        console.print("No matches found.")
+        return
+    table = Table(title=f"Search: {query}")
+    table.add_column("Kind")
+    table.add_column("Title")
+    table.add_column("Snippet", max_width=60)
+    for row in results:
+        table.add_row(row["kind"], row["title"], row["snippet"])
+    console.print(table)
+
+
+@voice_app.command("voices")
+def list_voices(ctx: typer.Context) -> None:
+    """List installed macOS voices with the recommended JARVIS British voice."""
+    catalog = request(ctx, "GET", "/api/v1/voice/voices").json()
+    console.print(f"Engine: {catalog['engine']} · Recommended: [bold]{catalog.get('recommended_voice') or 'browser default'}[/bold] ({catalog['recommended_locale']})")
+    console.print(catalog["note"])
+
+
+@app.command("briefing")
+def morning_briefing(ctx: typer.Context, speak: Annotated[bool, typer.Option("--speak", help="Play locally via macOS JARVIS voice.")] = False) -> None:
+    """Generate the M.A.R.S morning briefing from live host state."""
+    result = request(ctx, "POST", "/api/v1/briefing", timeout=30).json()
+    console.print(f"[bold]Briefing[/bold] ({result['provider']})")
+    console.print(result["spoken_text"])
+    if speak:
+        import shutil as _shutil
+        import subprocess as _sp
+        import tempfile as _tf
+        from pathlib import Path as _Path
+
+        resp = request(ctx, "POST", "/api/v1/voice/speak", json={"text": result["spoken_text"]}, timeout=25)
+        if _shutil.which("afplay"):
+            with _tf.NamedTemporaryFile(suffix=".wav", delete=False) as fp:
+                fp.write(resp.content)
+                temp_wav = _Path(fp.name)
+            try:
+                _sp.run(["afplay", str(temp_wav)], check=False)
+            finally:
+                temp_wav.unlink(missing_ok=True)
+
+
+@app.command("metrics")
+def metrics(ctx: typer.Context) -> None:
+    """Show local observability metrics across tasks, agents, tools, and knowledge."""
+    data = request(ctx, "GET", "/api/v1/metrics").json()
+    table = Table(title="M.A.R.S metrics", show_header=False)
+    table.add_row("Tasks", f"{data['tasks']['total']} (completion rate: {data['tasks']['completion_rate']*100:.0f}%)")
+    table.add_row("Agent runs", f"{data['agent_runs']['total']} ({data['agent_runs']['succeeded']} ok, {data['agent_runs']['failed']} failed, avg {data['agent_runs']['avg_duration_ms']} ms)")
+    table.add_row("Tool calls", f"{data['tool_calls']['total']} ({data['tool_calls']['succeeded']} ok, {data['tool_calls']['blocked']} blocked, {data['tool_calls']['failed']} failed)")
+    table.add_row("Knowledge", f"{data['knowledge']['research_reports']} research · {data['knowledge']['creative_briefs']} briefs · {data['knowledge']['generated_assets']} assets")
+    console.print(table)
 
 
 @task_app.command("cancel")
