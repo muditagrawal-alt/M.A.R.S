@@ -406,3 +406,103 @@ def test_task_cancel_posts_to_local_api(monkeypatch):
     assert "TASK-1234ABCD" in result.stdout
     assert "Cancelled" in result.stdout
     assert calls == [("POST", "http://127.0.0.1:8000/api/v1/tasks/TASK-1234ABCD/cancel")]
+
+
+def test_capability_discover_renders_host_items(monkeypatch):
+    def fake_request(method, url, **kwargs):
+        return response(
+            method,
+            url,
+            {
+                "host_os": "Darwin",
+                "host_arch": "arm64",
+                "summary": {"available": 4, "installed": 1, "not_connected": 2, "missing": 1},
+                "items": [
+                    {
+                        "id": "ffmpeg",
+                        "name": "FFmpeg",
+                        "category": "cli_tool",
+                        "status": "installed",
+                        "risk_level": "R1",
+                        "version": "ffmpeg version 7.1",
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(main.httpx, "request", fake_request)
+    result = runner.invoke(main.app, ["capability", "discover", "--refresh"])
+    assert result.exit_code == 0
+    assert "Darwin" in result.stdout
+    assert "FFmpeg" in result.stdout
+    assert "installed" in result.stdout
+
+
+def test_task_plan_and_audit_and_emergency_stop_commands(monkeypatch):
+    calls = []
+
+    def fake_request(method, url, **kwargs):
+        calls.append((method, url, kwargs.get("json")))
+        if url.endswith("/api/v1/tasks/plan"):
+            return response(
+                method,
+                url,
+                {
+                    "task": {"id": "TASK-PLAN1", "title": "Plan montage", "status": "queued", "plan_status": "planned"},
+                    "plan": {
+                        "overall_risk_level": "R3",
+                        "provider": "gemini",
+                        "model": "test-model",
+                        "policy_summary": "1 step queued for explicit approval.",
+                        "intent": {"interaction_type": "action", "ambiguity_level": "low"},
+                    },
+                    "nodes": [
+                        {
+                            "step_key": "s1",
+                            "agent_role": "creative",
+                            "risk_level": "R1",
+                            "policy_decision": "plan_only",
+                            "required_capability": "ffmpeg",
+                            "capability_status": "installed_unconnected",
+                            "title": "Build preview",
+                        }
+                    ],
+                    "approvals_created": [{"id": "APR-1"}],
+                },
+            )
+        if "/api/v1/audit-events" in url:
+            return response(
+                method,
+                url,
+                [
+                    {
+                        "created_at": "2026-12-29T08:00:00+00:00",
+                        "event_type": "task.planned",
+                        "risk_level": "R3",
+                        "decision": "planned",
+                        "summary": "Planned 1 step for TASK-PLAN1.",
+                    }
+                ],
+            )
+        if url.endswith("/api/v1/system/emergency-stop"):
+            return response(method, url, {"emergency_stop": True, "reason": "Manual pause"})
+        return response(method, url, {"emergency_stop": False})
+
+    monkeypatch.setattr(main.httpx, "request", fake_request)
+
+    planned = runner.invoke(main.app, ["task", "plan", "Plan montage", "--include-preferences"])
+    audit = runner.invoke(main.app, ["audit"])
+    stopped = runner.invoke(main.app, ["stop", "--reason", "Manual pause"])
+    resumed = runner.invoke(main.app, ["resume"])
+
+    assert planned.exit_code == 0
+    assert "TASK-PLAN1" in planned.stdout
+    assert "Build preview" in planned.stdout
+    assert "1 approval request(s)" in planned.stdout
+    assert calls[0][2]["include_personal_preferences"] is True
+    assert audit.exit_code == 0
+    assert "task.planned" in audit.stdout
+    assert stopped.exit_code == 0
+    assert "Emergency stop engaged" in stopped.stdout
+    assert resumed.exit_code == 0
+    assert "M.A.R.S resumed" in resumed.stdout
