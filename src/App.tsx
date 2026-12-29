@@ -56,17 +56,20 @@ import {
   getMarsIntegrations,
   getMarsLogs,
   getMarsMemories,
+  getMarsMetrics,
   getMarsModelStatus,
   getMarsProjectFiles,
   getMarsProjectMemories,
   getMarsProjects,
   getMarsSystemStatus,
   getMarsTasks,
+  getMarsVoiceCatalog,
   planMarsTask,
   probeMarsModelProvider,
   respondToMarsApproval,
   resumeMarsSystem,
   subscribeToMarsEvents,
+  synthesizeMarsJarvisAudio,
   toUiTask,
   updateMarsMemory,
   updateMarsProjectMemory,
@@ -77,6 +80,7 @@ import {
   type ApiCapabilityCategory,
   type ApiCapabilityGapReport,
   type ApiMemory,
+  type ApiMetrics,
   type ApiModelProbeResponse,
   type ApiModelStatus,
   type ApiProject,
@@ -85,11 +89,18 @@ import {
   type ApiRegistry,
   type ApiSystemControlState,
   type ApiTaskPlanDetail,
+  type ApiVoiceCatalog,
   type MarsEventSubscription,
   type PlanContextOptions,
   type UiTask,
 } from './api'
 import { TaskInspectorDialog } from './components/TaskInspectorDialog'
+import {
+  ExtensionsAndMcpPanel,
+  MorningBriefingCard,
+  ResearchCreativeAssetsPanel,
+  ToolsAndAgentsPanel,
+} from './components/OperationsPanels'
 
 type PageKey = 'overview' | 'voice' | 'activity' | 'workspace' | 'integrations' | 'memory' | 'capabilities'
 type TaskStatus = 'Running' | 'Queued' | 'Complete' | 'Cancelled'
@@ -131,6 +142,20 @@ function App() {
   const [approvalRegistry, setApprovalRegistry] = useState<ApiRegistry | null>(null)
   const [approvalRequests, setApprovalRequests] = useState<ApiApprovalRequest[]>([])
   const [auditEvents, setAuditEvents] = useState<ApiAuditEvent[]>([])
+  const [metrics, setMetrics] = useState<ApiMetrics | null>(null)
+  const [voiceCatalog, setVoiceCatalog] = useState<ApiVoiceCatalog | null>(null)
+  const [selectedJarvisVoice, setSelectedJarvisVoice] = useState(() => {
+    try {
+      return localStorage.getItem('mars-jarvis-voice-v1') || 'Daniel'
+    } catch {
+      return 'Daniel'
+    }
+  })
+  const [voicePersona, setVoicePersona] = useState<'jarvis' | 'neutral'>('jarvis')
+  const [jarvisRateWpm, setJarvisRateWpm] = useState(178)
+  const [autoSpeakReplies, setAutoSpeakReplies] = useState(true)
+  const audioRef = useRef<HTMLAudioElement | null>(null)
+  const audioUrlRef = useRef<string | null>(null)
   const [activityLogMessage, setActivityLogMessage] = useState('Task and execution history is unavailable while the local API is offline.')
   const [commandText, setCommandText] = useState('')
   const [composerProjectId, setComposerProjectId] = useState('')
@@ -284,7 +309,13 @@ function App() {
     nativeVoiceUnlistenRef.current?.()
     if (nativeVoiceActiveRef.current) void invoke('stop_voice_recognition').catch(() => undefined)
     if ('speechSynthesis' in window) window.speechSynthesis.cancel()
+    if (audioRef.current) audioRef.current.pause()
+    if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current)
   }, [])
+
+  useEffect(() => {
+    try { localStorage.setItem('mars-jarvis-voice-v1', selectedJarvisVoice) } catch { /* ignore */ }
+  }, [selectedJarvisVoice])
 
   useEffect(() => {
     let active = true
@@ -305,6 +336,8 @@ function App() {
           remoteApprovalRequests,
           recentLogs,
           remoteAuditEvents,
+          remoteMetrics,
+          remoteVoiceCatalog,
           remoteMemories,
         ] = await Promise.all([
           getMarsTasks(),
@@ -317,6 +350,8 @@ function App() {
           getMarsApprovalRequests().catch(() => []),
           getMarsLogs(50).catch(() => null),
           getMarsAuditEvents(50).catch(() => []),
+          getMarsMetrics().catch(() => null),
+          getMarsVoiceCatalog().catch(() => null),
           getMarsMemories().catch(() => null),
         ])
         if (!active) return
@@ -353,6 +388,16 @@ function App() {
         setApprovalRegistry(remoteApprovals)
         setApprovalRequests(remoteApprovalRequests)
         setAuditEvents(remoteAuditEvents)
+        setMetrics(remoteMetrics)
+        if (remoteVoiceCatalog) {
+          setVoiceCatalog(remoteVoiceCatalog)
+          if (
+            remoteVoiceCatalog.recommended_voice &&
+            !remoteVoiceCatalog.voices.some((v) => v.name === selectedJarvisVoice)
+          ) {
+            setSelectedJarvisVoice(remoteVoiceCatalog.recommended_voice)
+          }
+        }
         setActivityLogMessage(recentLogs?.message ?? 'Saved task history is available; tool execution logs are not connected.')
         if (syncedMemories) {
           memoriesRef.current = syncedMemories
@@ -514,6 +559,7 @@ function App() {
           role: entry.role === 'assistant' ? 'assistant' as const : 'user' as const,
           text: entry.text,
         })),
+        voicePersona,
       )
       const createdAt = new Date().toISOString()
       const userEntry: ConversationEntry = {
@@ -526,6 +572,7 @@ function App() {
       setConversations((current) => [assistantEntry, userEntry, ...current].slice(0, 100))
       setCommandText('')
       inputSourceRef.current = 'text'
+      if (autoSpeakReplies) void speakResponse(response.text)
     } catch {
       notify('M.A.R.S could not answer. Check the API connection and model provider status.')
     } finally {
@@ -559,23 +606,61 @@ function App() {
     }
   }
 
-  const speakResponse = (text: string) => {
+  const stopSpeaking = () => {
+    if ('speechSynthesis' in window) window.speechSynthesis.cancel()
+    if (audioRef.current) {
+      audioRef.current.pause()
+      audioRef.current.currentTime = 0
+    }
+    if (audioUrlRef.current) {
+      URL.revokeObjectURL(audioUrlRef.current)
+      audioUrlRef.current = null
+    }
+    setIsSpeaking(false)
+  }
+
+  const speakResponse = async (text: string) => {
+    stopSpeaking()
+    // Prefer native macOS British JARVIS voice (Daniel) via local API when available.
+    if (apiState === 'connected' && voiceCatalog?.available) {
+      try {
+        setIsSpeaking(true)
+        const wavBlob = await synthesizeMarsJarvisAudio(text, selectedJarvisVoice, jarvisRateWpm)
+        const objectUrl = URL.createObjectURL(wavBlob)
+        audioUrlRef.current = objectUrl
+        const audio = new Audio(objectUrl)
+        audioRef.current = audio
+        audio.onended = () => {
+          setIsSpeaking(false)
+          if (audioUrlRef.current === objectUrl) {
+            URL.revokeObjectURL(objectUrl)
+            audioUrlRef.current = null
+          }
+        }
+        audio.onerror = () => setIsSpeaking(false)
+        await audio.play()
+        return
+      } catch {
+        setIsSpeaking(false)
+      }
+    }
     if (!('speechSynthesis' in window)) {
       notify('Read-aloud is not available in this webview.')
       return
     }
-    window.speechSynthesis.cancel()
     const utterance = new SpeechSynthesisUtterance(text)
-    utterance.lang = speechLocale
+    const availableVoices = window.speechSynthesis.getVoices()
+    const britishVoice =
+      availableVoices.find((v) => v.name.toLowerCase().includes('daniel')) ??
+      availableVoices.find((v) => v.lang.toLowerCase() === 'en-gb')
+    if (britishVoice) utterance.voice = britishVoice
+    utterance.lang = britishVoice?.lang || (voicePersona === 'jarvis' ? 'en-GB' : speechLocale)
+    utterance.rate = voicePersona === 'jarvis' ? 0.94 : 1.0
+    utterance.pitch = voicePersona === 'jarvis' ? 0.92 : 1.0
     utterance.onstart = () => setIsSpeaking(true)
     utterance.onend = () => setIsSpeaking(false)
     utterance.onerror = () => setIsSpeaking(false)
     window.speechSynthesis.speak(utterance)
-  }
-
-  const stopSpeaking = () => {
-    if ('speechSynthesis' in window) window.speechSynthesis.cancel()
-    setIsSpeaking(false)
   }
 
   const cancelQueuedTask = async (task: Task) => {
@@ -813,6 +898,9 @@ function App() {
               modelStatus={modelStatus}
               systemStatus={systemStatus}
               capabilityCatalog={capabilityCatalog}
+              metrics={metrics}
+              onSpeakText={(text) => void speakResponse(text)}
+              onToast={notify}
               pendingApprovalCount={approvalRequests.filter((item) => item.status === 'pending').length}
             />
           )}
@@ -823,12 +911,21 @@ function App() {
             isResponding={isResponding}
             isSpeaking={isSpeaking}
             locale={speechLocale}
+            voiceCatalog={voiceCatalog}
+            selectedVoice={selectedJarvisVoice}
+            voicePersona={voicePersona}
+            rateWpm={jarvisRateWpm}
+            autoSpeak={autoSpeakReplies}
             draftSource={inputSourceRef.current}
             onLocaleChange={setSpeechLocale}
+            onVoiceChange={setSelectedJarvisVoice}
+            onPersonaChange={setVoicePersona}
+            onRateChange={setJarvisRateWpm}
+            onAutoSpeakChange={setAutoSpeakReplies}
             onCommandChange={updateTypedCommand}
             onToggleListening={toggleListening}
             onAskMars={askMars}
-            onSpeak={speakResponse}
+            onSpeak={(text) => void speakResponse(text)}
             onStopSpeaking={stopSpeaking}
             onUseRequest={(text, source) => { inputSourceRef.current = source; setCommandText(text); setPage('overview') }}
             onClearHistory={() => setConversations([])}
@@ -849,6 +946,7 @@ function App() {
           {page === 'workspace' && <WorkspaceScreen
             projects={projects}
             tasks={tasks}
+            apiState={apiState}
             onCreateProject={createProject}
             onArchiveProject={archiveProject}
             onStartProjectTask={(projectId) => { setComposerProjectId(projectId); setPage('overview') }}
@@ -861,7 +959,11 @@ function App() {
             apiState={apiState}
             registry={integrationRegistry}
             onToggleEmergencyStop={toggleEmergencyStop}
-            onRefreshAudit={() => { void getMarsAuditEvents(50).then(setAuditEvents).catch(() => undefined); void getMarsModelStatus().then(setModelStatus).catch(() => undefined) }}
+            onRefreshAudit={() => {
+              void getMarsAuditEvents(50).then(setAuditEvents).catch(() => undefined)
+              void getMarsModelStatus().then(setModelStatus).catch(() => undefined)
+              void getMarsApprovalRequests().then(setApprovalRequests).catch(() => undefined)
+            }}
           />}
           {page === 'memory' && <MemoryScreen
             memories={memories}
@@ -955,6 +1057,9 @@ function OverviewScreen({
   modelStatus,
   systemStatus,
   capabilityCatalog,
+  metrics,
+  onSpeakText,
+  onToast,
   pendingApprovalCount,
 }: {
   tasks: Task[]
@@ -972,6 +1077,9 @@ function OverviewScreen({
   modelStatus: ApiModelStatus | null
   systemStatus: ApiSystemControlState | null
   capabilityCatalog: ApiCapabilityCatalog | null
+  metrics: ApiMetrics | null
+  onSpeakText: (text: string) => void
+  onToast: (message: string) => void
   pendingApprovalCount: number
 }) {
   const [composerMode, setComposerMode] = useState<'plan' | 'save'>('plan')
@@ -1135,6 +1243,7 @@ function OverviewScreen({
         </section>
         <section className="principle-note"><span className="principle-line" /><p>Every consequential action waits for your approval.</p><span className="principle-caption">USER CONTROL · ALWAYS</span></section>
       </div>
+      <MorningBriefingCard apiState={apiState} metrics={metrics} onSpeakText={onSpeakText} onToast={onToast} />
     </div>
   )
 }
@@ -1146,8 +1255,17 @@ function VoiceScreen({
   isResponding,
   isSpeaking,
   locale,
+  voiceCatalog,
+  selectedVoice,
+  voicePersona,
+  rateWpm,
+  autoSpeak,
   draftSource,
   onLocaleChange,
+  onVoiceChange,
+  onPersonaChange,
+  onRateChange,
+  onAutoSpeakChange,
   onCommandChange,
   onToggleListening,
   onAskMars,
@@ -1163,8 +1281,17 @@ function VoiceScreen({
   isResponding: boolean
   isSpeaking: boolean
   locale: string
+  voiceCatalog: ApiVoiceCatalog | null
+  selectedVoice: string
+  voicePersona: 'jarvis' | 'neutral'
+  rateWpm: number
+  autoSpeak: boolean
   draftSource: 'voice' | 'text'
   onLocaleChange: (locale: string) => void
+  onVoiceChange: (voice: string) => void
+  onPersonaChange: (persona: 'jarvis' | 'neutral') => void
+  onRateChange: (rate: number) => void
+  onAutoSpeakChange: (enabled: boolean) => void
   onCommandChange: (text: string) => void
   onToggleListening: () => void
   onAskMars: () => void
@@ -1200,6 +1327,42 @@ function VoiceScreen({
             {knownLocales.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
             {!knownLocales.some(([value]) => value === locale) && <option value={locale}>{locale}</option>}
           </select></label>
+          <div className="jarvis-voice-box">
+            <div className="jarvis-voice-header">
+              <strong>JARVIS-style voice profile</strong>
+              <button type="button" className="archive-project-button" onClick={() => onSpeak('At your service. M.A.R.S systems are online and standing by.')}>
+                <SpeakerHigh size={12} /> Test voice
+              </button>
+            </div>
+            <label className="speech-locale-control">
+              <span>Persona</span>
+              <select value={voicePersona} onChange={(e) => onPersonaChange(e.currentTarget.value as 'jarvis' | 'neutral')}>
+                <option value="jarvis">JARVIS (composed British)</option>
+                <option value="neutral">Neutral assistant</option>
+              </select>
+            </label>
+            {voiceCatalog?.voices.length ? (
+              <label className="speech-locale-control">
+                <span>macOS voice</span>
+                <select value={selectedVoice} onChange={(e) => onVoiceChange(e.currentTarget.value)}>
+                  {voiceCatalog.voices.slice(0, 30).map((v) => (
+                    <option key={`${v.name}-${v.locale}`} value={v.name}>
+                      {v.name} ({v.locale}){v.is_recommended ? ' · JARVIS pick' : ''}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
+            <label className="speech-locale-control">
+              <span>Cadence ({rateWpm} wpm)</span>
+              <input type="range" min={130} max={230} value={rateWpm} onChange={(e) => onRateChange(Number(e.currentTarget.value))} aria-label="Speech rate words per minute" />
+            </label>
+            <label className="check-option">
+              <input type="checkbox" checked={autoSpeak} onChange={(e) => onAutoSpeakChange(e.currentTarget.checked)} />
+              <span>Speak replies automatically</span>
+            </label>
+            <small>{voiceCatalog?.note ?? 'Uses built-in British speech (Daniel en-GB on macOS) or Web Speech fallback.'}</small>
+          </div>
           <div className="voice-draft">
             <label className="voice-draft-label" htmlFor="voice-draft-input">MESSAGE</label>
             <textarea id="voice-draft-input" value={commandText} onChange={(event) => onCommandChange(event.target.value)} placeholder="Your transcript appears here. You can also type your request." />
@@ -1355,9 +1518,10 @@ function ActivityScreen({ tasks, onToast, onCancelTask, onInspectTask, onResolve
   )
 }
 
-function WorkspaceScreen({ projects, tasks, onCreateProject, onArchiveProject, onStartProjectTask, onToast }: {
+function WorkspaceScreen({ projects, tasks, apiState, onCreateProject, onArchiveProject, onStartProjectTask, onToast }: {
   projects: ApiProject[]
   tasks: Task[]
+  apiState: 'checking' | 'connected' | 'offline'
   onCreateProject: (name: string, description: string) => Promise<boolean>
   onArchiveProject: (projectId: string) => void
   onStartProjectTask: (projectId: string) => void
@@ -1462,7 +1626,8 @@ function WorkspaceScreen({ projects, tasks, onCreateProject, onArchiveProject, o
         {!projects.length && <div className="project-empty"><EmptyState title="No projects yet" detail="Create a project to start keeping its context in M.A.R.S." /></div>}
         <button className="project-card project-new" onClick={() => setFormOpen(true)}><span className="new-project-mark"><Plus size={21} /></span><strong>New project</strong><span>Save local project context</span></button>
       </div>
-      <div className="workspace-note"><ShieldCheck size={16} /><span>Project files stay on this host and are not sent to a model automatically. Project-specific memory and generated asset workflows are not connected; personal preferences sync through the host.</span></div>
+      <div className="workspace-note"><ShieldCheck size={16} /><span>Project files stay on this host and are not sent to a model automatically. Research, creative briefs, and generated assets are stored locally.</span></div>
+      <ResearchCreativeAssetsPanel apiState={apiState} projects={projects} onToast={onToast} />
     </div>
   )
 }
@@ -1582,7 +1747,8 @@ function IntegrationsScreen({ onToast, modelStatus, systemStatus, apiState, regi
           <button className="integration-action" onClick={() => onToast(name + ' setup will be enabled when its backend connector is implemented.')}>Set up<ArrowRight size={15} /></button>
         </article>)}
       </div>
-      <div className="integration-security"><ShieldCheck size={18} /><p>Every connector will go through the M.A.R.S policy layer. An integration does not grant the assistant blanket access to an account.</p></div>
+      <div className="integration-security"><ShieldCheck size={18} /><p>Every connector and MCP tool call goes through the M.A.R.S Tool Broker and policy layer. An integration does not grant blanket access to an account.</p></div>
+      <ExtensionsAndMcpPanel apiState={apiState} onRefreshApprovals={onRefreshAudit} onToast={onToast} />
     </div>
   )
 }
@@ -1860,7 +2026,8 @@ function CapabilitiesScreen({ onToast, catalog, apiState, isRefreshing, onRefres
         {catalog && !filteredItems.length && <EmptyState title="Nothing in this category" detail="Choose another category filter to view discovered capabilities." />}
         {!catalog && <EmptyState title="Capability status unavailable" detail="Start the local API and refresh to load the current registry." />}
       </section>
-      <div className="capability-principle"><div className="principle-icon"><ShieldCheck size={20} /></div><div><strong>Models can recommend an action. Only policy can authorise one.</strong><p>The capability registry, host probes, and R0–R4 policy engine remain separate from model reasoning.</p></div></div>
+      <div className="capability-principle"><div className="principle-icon"><ShieldCheck size={20} /></div><div><strong>Models can recommend an action. Only policy can authorise one.</strong><p>The capability registry, host probes, Tool Broker, and R0–R4 policy engine remain separate from model reasoning.</p></div></div>
+      <ToolsAndAgentsPanel apiState={apiState} onToast={onToast} />
     </div>
   )
 }
