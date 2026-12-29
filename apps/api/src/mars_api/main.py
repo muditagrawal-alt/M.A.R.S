@@ -23,11 +23,43 @@ from fastapi.responses import FileResponse, JSONResponse
 from jsonschema import Draft202012Validator, ValidationError as JsonSchemaValidationError
 from pydantic import BaseModel, Field, ValidationError as PydanticValidationError
 from dotenv import load_dotenv
+from mars_api.agents import (
+    AgentManifest,
+    AgentRunRecord,
+    CodingWorkspaceRecord,
+    SPECIALIST_AGENTS,
+    create_isolated_worktree,
+    execute_task_dag,
+    get_worktree_diff,
+    list_coding_adapters,
+    remove_worktree,
+)
 from mars_api.capabilities import (
     CapabilityCatalog,
     CapabilityGapReport,
     analyze_capability_gaps,
     discover_capabilities,
+)
+from mars_api.connectors import ConnectorInfo, register_builtin_connectors
+from mars_api.creative import (
+    CreativeBriefRecord,
+    CreativeBriefRequest,
+    GeneratedAssetRecord,
+    build_morning_briefing,
+    generate_creative_brief,
+)
+from mars_api.extensions import (
+    ExtensionProposalRecord,
+    VERIFIED_EXTENSIONS,
+    create_extension_proposal,
+    list_verified_extensions,
+)
+from mars_api.mcp_client import (
+    McpServerCreate,
+    McpServerRecord,
+    create_mcp_server_record,
+    discover_mcp_tools,
+    register_mcp_server_tools,
 )
 from mars_api.models import (
     GenerateRequest,
@@ -38,7 +70,15 @@ from mars_api.models import (
     ModelStatus,
     TokenUsage,
 )
+from mars_api.observability import compute_observability_metrics
 from mars_api.policy import RiskLevel
+from mars_api.research import (
+    ResearchFindingRecord,
+    ResearchRequest,
+    ResearchSourceRecord,
+    run_research_report,
+    search_knowledge_fts,
+)
 from mars_api.supervisor import (
     ContextManifest,
     IntentRecord,
@@ -48,6 +88,19 @@ from mars_api.supervisor import (
     build_context_bundle,
     build_supervisor_prompt,
     evaluate_and_finalize_plan,
+)
+from mars_api.tool_broker import (
+    ToolBroker,
+    ToolCallRecord,
+    ToolDefinition,
+    ToolExecuteRequest,
+    ToolExecuteResult,
+)
+from mars_api.voice import (
+    SpeakRequest,
+    VoiceCatalog,
+    list_installed_voices,
+    synthesize_jarvis_wav,
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[4]
@@ -186,9 +239,10 @@ class TaskNodeRecord(BaseModel):
     action_target: str
     verification_criteria: str
     capability_status: str
-    status: Literal["planned", "awaiting_approval", "blocked", "approved", "rejected", "cancelled"]
+    status: Literal["planned", "awaiting_approval", "blocked", "approved", "rejected", "running", "completed", "failed", "cancelled"]
     approval_id: str | None = None
     action_hash: str
+    output_text: str | None = None
     created_at: str
 
 
@@ -323,6 +377,22 @@ ALLOWED_ATTACHMENT_TYPES = {
 
 model_gateway = ModelGateway.from_env()
 model_generation_lock = Lock()
+tool_broker = ToolBroker()
+_registered_data_dir: Path | None = None
+_connector_infos: list[ConnectorInfo] = []
+
+
+def get_tool_broker() -> ToolBroker:
+    global _registered_data_dir, _connector_infos
+    resolved = DATA_DIR.resolve()
+    if _registered_data_dir != resolved:
+        _connector_infos = register_builtin_connectors(
+            tool_broker,
+            data_dir=DATA_DIR,
+            project_root=PROJECT_ROOT,
+        )
+        _registered_data_dir = resolved
+    return tool_broker
 
 
 class EventHub:
@@ -497,6 +567,164 @@ def initialize_db() -> None:
                 FOREIGN KEY(plan_id) REFERENCES task_plans(id) ON DELETE CASCADE,
                 FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
             )
+            """
+        )
+        _ensure_column(connection, "task_nodes", "output_text", "TEXT")
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tool_calls (
+                id TEXT PRIMARY KEY,
+                tool_name TEXT NOT NULL,
+                connector_id TEXT NOT NULL,
+                task_id TEXT,
+                approval_id TEXT,
+                actor TEXT NOT NULL,
+                risk_level TEXT NOT NULL,
+                status TEXT NOT NULL,
+                action_hash TEXT NOT NULL,
+                arguments_summary TEXT NOT NULL,
+                output_summary TEXT NOT NULL,
+                error TEXT,
+                duration_ms INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS extension_proposals (
+                id TEXT PRIMARY KEY,
+                extension_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                official_url TEXT NOT NULL,
+                license TEXT NOT NULL,
+                cost TEXT NOT NULL,
+                disk_estimate_mb INTEGER NOT NULL,
+                install_command TEXT NOT NULL,
+                uninstall_command TEXT NOT NULL,
+                security_notes TEXT NOT NULL,
+                status TEXT NOT NULL,
+                approval_id TEXT,
+                detected_version TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS mcp_servers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                command TEXT NOT NULL,
+                args_json TEXT NOT NULL,
+                default_risk_level TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                status TEXT NOT NULL,
+                tools_count INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                last_synced_at TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS agent_runs (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                node_id TEXT,
+                agent_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                output TEXT NOT NULL,
+                verification_passed INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                finished_at TEXT
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS coding_workspaces (
+                id TEXT PRIMARY KEY,
+                task_id TEXT,
+                adapter TEXT NOT NULL,
+                branch TEXT NOT NULL,
+                worktree_path TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS research_findings (
+                id TEXT PRIMARY KEY,
+                project_id TEXT,
+                query TEXT NOT NULL,
+                title TEXT NOT NULL,
+                summary_markdown TEXT NOT NULL,
+                verified_citations_json TEXT NOT NULL,
+                unverified_citations_json TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS research_sources (
+                id TEXT PRIMARY KEY,
+                finding_id TEXT NOT NULL,
+                source_type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                authors TEXT NOT NULL,
+                url TEXT NOT NULL,
+                identifier TEXT NOT NULL,
+                published TEXT NOT NULL,
+                snippet TEXT NOT NULL,
+                credibility TEXT NOT NULL,
+                FOREIGN KEY(finding_id) REFERENCES research_findings(id) ON DELETE CASCADE
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS generated_assets (
+                id TEXT PRIMARY KEY,
+                project_id TEXT,
+                kind TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                description TEXT NOT NULL,
+                storage_key TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS creative_briefs (
+                id TEXT PRIMARY KEY,
+                project_id TEXT,
+                title TEXT NOT NULL,
+                brief_json TEXT NOT NULL,
+                asset_id TEXT,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts
+            USING fts5(doc_id, kind, project_id, title, body)
             """
         )
         connection.execute(
@@ -2445,3 +2673,515 @@ async def websocket_events(socket: WebSocket) -> None:
         pass
     finally:
         await event_hub.disconnect(socket)
+
+
+# ---------------------------------------------------------------------------
+# Phase 3: Tool Broker
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/v1/tools", response_model=list[ToolDefinition])
+def list_registered_tools() -> list[ToolDefinition]:
+    return get_tool_broker().list_tools()
+
+
+@app.post("/api/v1/tools/execute", response_model=ToolExecuteResult)
+async def execute_tool(payload: ToolExecuteRequest) -> ToolExecuteResult:
+    result = get_tool_broker().execute(
+        payload,
+        connect_db=connect_db,
+        emergency_stop_checker=lambda conn: _read_emergency_stop(conn)[0],
+        audit_recorder=record_audit_event,
+    )
+    await event_hub.broadcast({"type": "tool.executed", "call": result.call.model_dump()})
+    return result
+
+
+@app.get("/api/v1/tool-calls", response_model=list[ToolCallRecord])
+def list_tool_calls(limit: int = 50) -> list[ToolCallRecord]:
+    bounded = max(1, min(limit, 200))
+    with connect_db() as connection:
+        rows = connection.execute(
+            "SELECT * FROM tool_calls ORDER BY created_at DESC LIMIT ?", (bounded,)
+        ).fetchall()
+    return [ToolCallRecord(**dict(row)) for row in rows]
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: Extension Manager
+# ---------------------------------------------------------------------------
+
+
+class ExtensionProposeRequest(BaseModel):
+    extension_id: str = Field(min_length=1, max_length=80)
+
+
+@app.get("/api/v1/extensions/catalog")
+def get_extension_catalog() -> list[dict[str, Any]]:
+    return list_verified_extensions()
+
+
+@app.get("/api/v1/extensions/proposals", response_model=list[ExtensionProposalRecord])
+def list_extension_proposals() -> list[ExtensionProposalRecord]:
+    with connect_db() as connection:
+        rows = connection.execute(
+            "SELECT * FROM extension_proposals ORDER BY created_at DESC LIMIT 100"
+        ).fetchall()
+    return [ExtensionProposalRecord(**dict(row)) for row in rows]
+
+
+@app.post("/api/v1/extensions/propose", response_model=ExtensionProposalRecord, status_code=201)
+async def propose_extension(payload: ExtensionProposeRequest) -> ExtensionProposalRecord:
+    try:
+        record, approval_dict = create_extension_proposal(
+            extension_id=payload.extension_id,
+            connect_db=connect_db,
+            audit_recorder=record_audit_event,
+            approval_columns=APPROVAL_COLUMNS,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if approval_dict:
+        await event_hub.broadcast({"type": "approval.created", "approval": approval_dict})
+    return record
+
+
+@app.post("/api/v1/extensions/proposals/{proposal_id}/verify", response_model=ExtensionProposalRecord)
+def verify_extension_proposal(proposal_id: str) -> ExtensionProposalRecord:
+    now = datetime.now(UTC).isoformat()
+    with connect_db() as connection:
+        row = connection.execute(
+            "SELECT * FROM extension_proposals WHERE id = ?", (proposal_id,)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Extension proposal not found.")
+        approval_status = None
+        if row["approval_id"]:
+            ap_row = connection.execute(
+                "SELECT status FROM approval_requests WHERE id = ?", (row["approval_id"],)
+            ).fetchone()
+            approval_status = ap_row["status"] if ap_row else None
+        if approval_status != "approved":
+            raise HTTPException(status_code=409, detail="Approve this extension proposal in the Approval Inbox first.")
+        entry = VERIFIED_EXTENSIONS.get(row["extension_id"])
+        import shutil as _shutil
+
+        detected_version = None
+        if entry and entry.binary and _shutil.which(entry.binary):
+            import subprocess as _sp
+
+            try:
+                out = _sp.run([entry.binary, "--version"], capture_output=True, text=True, timeout=3, check=False, shell=False)
+                detected_version = ((out.stdout or out.stderr).splitlines() or [""])[0][:80]
+            except Exception:
+                detected_version = "installed"
+            new_status = "installed_verified"
+        else:
+            new_status = "approved"
+        connection.execute(
+            "UPDATE extension_proposals SET status = ?, detected_version = ?, updated_at = ? WHERE id = ?",
+            (new_status, detected_version, now, proposal_id),
+        )
+        updated = connection.execute(
+            "SELECT * FROM extension_proposals WHERE id = ?", (proposal_id,)
+        ).fetchone()
+        record_audit_event(
+            connection,
+            event_type="extension.verified",
+            actor="extension_manager",
+            approval_id=row["approval_id"],
+            risk_level="R2",
+            decision=new_status,
+            summary=f"Extension {row['name']} verification state: {new_status}",
+        )
+    assert updated is not None
+    return ExtensionProposalRecord(**dict(updated))
+
+
+@app.post("/api/v1/extensions/proposals/{proposal_id}/remove", response_model=ExtensionProposalRecord)
+def remove_extension_proposal(proposal_id: str) -> ExtensionProposalRecord:
+    now = datetime.now(UTC).isoformat()
+    with connect_db() as connection:
+        row = connection.execute(
+            "SELECT * FROM extension_proposals WHERE id = ?", (proposal_id,)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Extension proposal not found.")
+        connection.execute(
+            "UPDATE extension_proposals SET status = 'removed', updated_at = ? WHERE id = ?",
+            (now, proposal_id),
+        )
+        updated = connection.execute(
+            "SELECT * FROM extension_proposals WHERE id = ?", (proposal_id,)
+        ).fetchone()
+    assert updated is not None
+    return ExtensionProposalRecord(**dict(updated))
+
+
+# ---------------------------------------------------------------------------
+# Phase 5: Integration Registry & MCP Client
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/v1/integrations/registry", response_model=list[ConnectorInfo])
+def get_integration_registry() -> list[ConnectorInfo]:
+    get_tool_broker()
+    return _connector_infos
+
+
+def _row_to_mcp(row: sqlite3.Row) -> McpServerRecord:
+    return McpServerRecord(
+        id=row["id"],
+        name=row["name"],
+        command=row["command"],
+        args=json.loads(row["args_json"] or "[]"),
+        default_risk_level=row["default_risk_level"],
+        enabled=bool(row["enabled"]),
+        status=row["status"],
+        tools_count=int(row["tools_count"] or 0),
+        last_error=row["last_error"],
+        last_synced_at=row["last_synced_at"],
+        created_at=row["created_at"],
+    )
+
+
+@app.get("/api/v1/mcp/servers", response_model=list[McpServerRecord])
+def list_mcp_servers() -> list[McpServerRecord]:
+    with connect_db() as connection:
+        rows = connection.execute("SELECT * FROM mcp_servers ORDER BY created_at DESC").fetchall()
+    return [_row_to_mcp(row) for row in rows]
+
+
+@app.post("/api/v1/mcp/servers", response_model=McpServerRecord, status_code=201)
+def register_mcp_server(payload: McpServerCreate) -> McpServerRecord:
+    try:
+        record = create_mcp_server_record(payload, connect_db=connect_db)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    with connect_db() as connection:
+        record_audit_event(
+            connection,
+            event_type="mcp.registered",
+            actor="user",
+            risk_level=record.default_risk_level,
+            decision="registered",
+            summary=f"Registered MCP server {record.name} ({record.id}).",
+        )
+    return record
+
+
+@app.post("/api/v1/mcp/servers/{server_id}/sync", response_model=McpServerRecord)
+def sync_mcp_server(server_id: str) -> McpServerRecord:
+    with connect_db() as connection:
+        row = connection.execute("SELECT * FROM mcp_servers WHERE id = ?", (server_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="MCP server not found.")
+    server = _row_to_mcp(row)
+    now = datetime.now(UTC).isoformat()
+    try:
+        tools = discover_mcp_tools(server.command, server.args)
+        count = register_mcp_server_tools(get_tool_broker(), server, tools)
+        status, error = "connected", None
+    except Exception as exc:
+        count, status, error = 0, "error", str(exc)[:300]
+    with connect_db() as connection:
+        connection.execute(
+            "UPDATE mcp_servers SET status = ?, tools_count = ?, last_error = ?, last_synced_at = ? WHERE id = ?",
+            (status, count, error, now, server_id),
+        )
+        updated = connection.execute("SELECT * FROM mcp_servers WHERE id = ?", (server_id,)).fetchone()
+    assert updated is not None
+    return _row_to_mcp(updated)
+
+
+@app.delete("/api/v1/mcp/servers/{server_id}", status_code=204)
+def delete_mcp_server(server_id: str) -> Response:
+    with connect_db() as connection:
+        cursor = connection.execute("DELETE FROM mcp_servers WHERE id = ?", (server_id,))
+    if cursor.rowcount == 0:
+        raise HTTPException(status_code=404, detail="MCP server not found.")
+    get_tool_broker().unregister_by_connector(f"mcp:{server_id}")
+    return Response(status_code=204)
+
+
+# ---------------------------------------------------------------------------
+# Phase 6: Specialist Agents, DAG Executor & Coding-Agent Orchestrator
+# ---------------------------------------------------------------------------
+
+
+class CodingWorkspaceCreate(BaseModel):
+    prompt: str = Field(min_length=3, max_length=2000)
+    adapter: str = Field(default="development_agent", max_length=60)
+    task_id: str | None = Field(default=None, max_length=80)
+
+
+@app.get("/api/v1/agents/manifests", response_model=list[AgentManifest])
+def get_agent_manifests() -> list[AgentManifest]:
+    return list(SPECIALIST_AGENTS)
+
+
+@app.get("/api/v1/agents/coding-adapters")
+def get_coding_adapters() -> list[dict[str, Any]]:
+    return list_coding_adapters()
+
+
+@app.get("/api/v1/coding-workspaces", response_model=list[CodingWorkspaceRecord])
+def list_coding_workspaces() -> list[CodingWorkspaceRecord]:
+    with connect_db() as connection:
+        rows = connection.execute("SELECT * FROM coding_workspaces ORDER BY created_at DESC LIMIT 50").fetchall()
+    return [CodingWorkspaceRecord(**dict(row)) for row in rows]
+
+
+@app.post("/api/v1/coding-workspaces", response_model=CodingWorkspaceRecord, status_code=201)
+def create_coding_workspace(payload: CodingWorkspaceCreate) -> CodingWorkspaceRecord:
+    try:
+        return create_isolated_worktree(
+            project_root=PROJECT_ROOT,
+            data_dir=DATA_DIR,
+            prompt=payload.prompt,
+            adapter=payload.adapter,
+            task_id=payload.task_id,
+            connect_db=connect_db,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/coding-workspaces/{workspace_id}/diff")
+def inspect_coding_workspace_diff(workspace_id: str) -> dict[str, Any]:
+    with connect_db() as connection:
+        row = connection.execute("SELECT worktree_path FROM coding_workspaces WHERE id = ?", (workspace_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Coding workspace not found.")
+    try:
+        return get_worktree_diff(row["worktree_path"], data_dir=DATA_DIR)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/v1/coding-workspaces/{workspace_id}", status_code=204)
+def delete_coding_workspace(workspace_id: str) -> Response:
+    try:
+        remove_worktree(workspace_id, project_root=PROJECT_ROOT, data_dir=DATA_DIR, connect_db=connect_db)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Coding workspace not found.") from exc
+    return Response(status_code=204)
+
+
+@app.post("/api/v1/tasks/{task_id}/execute")
+async def execute_planned_task(task_id: str) -> dict[str, Any]:
+    try:
+        return await execute_task_dag(
+            task_id=task_id,
+            broker=get_tool_broker(),
+            connect_db=connect_db,
+            emergency_stop_checker=lambda conn: _read_emergency_stop(conn)[0],
+            model_invoke=_invoke_model_gateway,
+            audit_recorder=record_audit_event,
+            broadcast=event_hub.broadcast,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=423, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/agent-runs", response_model=list[AgentRunRecord])
+def list_agent_runs(task_id: str | None = None, limit: int = 50) -> list[AgentRunRecord]:
+    bounded = max(1, min(limit, 200))
+    with connect_db() as connection:
+        if task_id:
+            rows = connection.execute(
+                "SELECT * FROM agent_runs WHERE task_id = ? ORDER BY created_at DESC LIMIT ?",
+                (task_id, bounded),
+            ).fetchall()
+        else:
+            rows = connection.execute(
+                "SELECT * FROM agent_runs ORDER BY created_at DESC LIMIT ?", (bounded,)
+            ).fetchall()
+    return [AgentRunRecord(**{**dict(row), "verification_passed": bool(row["verification_passed"])}) for row in rows]
+
+
+# ---------------------------------------------------------------------------
+# Phase 7: Research Intelligence, FTS5 Search, Creative Briefs & Assets
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/v1/search")
+def search_knowledge(q: str = "", limit: int = 20) -> dict[str, Any]:
+    query = q.strip()
+    if not query:
+        return {"query": "", "results": []}
+    with connect_db() as connection:
+        results = search_knowledge_fts(connection, query, limit=limit)
+    return {"query": query, "results": results}
+
+
+@app.get("/api/v1/research", response_model=list[ResearchFindingRecord])
+def list_research_reports(limit: int = 30) -> list[ResearchFindingRecord]:
+    bounded = max(1, min(limit, 100))
+    with connect_db() as connection:
+        rows = connection.execute(
+            "SELECT * FROM research_findings ORDER BY created_at DESC LIMIT ?", (bounded,)
+        ).fetchall()
+        items: list[ResearchFindingRecord] = []
+        for row in rows:
+            src_rows = connection.execute(
+                "SELECT * FROM research_sources WHERE finding_id = ?", (row["id"],)
+            ).fetchall()
+            items.append(
+                ResearchFindingRecord(
+                    id=row["id"],
+                    project_id=row["project_id"],
+                    query=row["query"],
+                    title=row["title"],
+                    summary_markdown=row["summary_markdown"],
+                    verified_citations=json.loads(row["verified_citations_json"] or "[]"),
+                    unverified_citations=json.loads(row["unverified_citations_json"] or "[]"),
+                    provider=row["provider"],
+                    model=row["model"],
+                    sources=[ResearchSourceRecord(**dict(s)) for s in src_rows],
+                    created_at=row["created_at"],
+                )
+            )
+    return items
+
+
+@app.post("/api/v1/research", response_model=ResearchFindingRecord, status_code=201)
+def create_research_report(payload: ResearchRequest) -> ResearchFindingRecord:
+    try:
+        return run_research_report(
+            payload,
+            connect_db=connect_db,
+            model_invoke=_invoke_model_gateway,
+            audit_recorder=record_audit_event,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/creative/briefs", response_model=list[CreativeBriefRecord])
+def list_creative_briefs(limit: int = 30) -> list[CreativeBriefRecord]:
+    bounded = max(1, min(limit, 100))
+    with connect_db() as connection:
+        rows = connection.execute(
+            "SELECT cb.*, ga.filename AS asset_filename FROM creative_briefs cb "
+            "LEFT JOIN generated_assets ga ON ga.id = cb.asset_id "
+            "ORDER BY cb.created_at DESC LIMIT ?",
+            (bounded,),
+        ).fetchall()
+    return [
+        CreativeBriefRecord(
+            id=row["id"],
+            project_id=row["project_id"],
+            title=row["title"],
+            brief=json.loads(row["brief_json"] or "{}"),
+            asset_id=row["asset_id"],
+            asset_filename=row["asset_filename"],
+            provider=row["provider"],
+            model=row["model"],
+            created_at=row["created_at"],
+        )
+        for row in rows
+    ]
+
+
+@app.post("/api/v1/creative/briefs", response_model=CreativeBriefRecord, status_code=201)
+def create_creative_brief_route(payload: CreativeBriefRequest) -> CreativeBriefRecord:
+    try:
+        return generate_creative_brief(
+            payload,
+            data_dir=DATA_DIR,
+            connect_db=connect_db,
+            model_invoke=_invoke_model_gateway,
+            audit_recorder=record_audit_event,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/assets", response_model=list[GeneratedAssetRecord])
+def list_generated_assets(limit: int = 50) -> list[GeneratedAssetRecord]:
+    bounded = max(1, min(limit, 100))
+    with connect_db() as connection:
+        rows = connection.execute(
+            "SELECT id, project_id, kind, filename, media_type, size_bytes, description, created_at "
+            "FROM generated_assets ORDER BY created_at DESC LIMIT ?",
+            (bounded,),
+        ).fetchall()
+    return [GeneratedAssetRecord(**dict(row)) for row in rows]
+
+
+@app.get("/api/v1/assets/{asset_id}/download")
+def download_generated_asset(asset_id: str) -> FileResponse:
+    with connect_db() as connection:
+        row = connection.execute(
+            "SELECT storage_key, filename, media_type FROM generated_assets WHERE id = ?",
+            (asset_id,),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Asset not found.")
+    data_root = DATA_DIR.resolve()
+    stored_path = (DATA_DIR / row["storage_key"]).resolve()
+    try:
+        stored_path.relative_to(data_root)
+    except ValueError as exc:
+        raise HTTPException(status_code=500, detail="Asset path is invalid.") from exc
+    if not stored_path.is_file():
+        raise HTTPException(status_code=404, detail="Asset file is missing from local storage.")
+    return FileResponse(
+        stored_path,
+        media_type=row["media_type"],
+        filename=row["filename"],
+        headers={"X-Content-Type-Options": "nosniff"},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 8: JARVIS Voice Synthesis & Executive Briefing
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/v1/voice/voices", response_model=VoiceCatalog)
+def get_voice_catalog() -> VoiceCatalog:
+    return list_installed_voices()
+
+
+@app.post("/api/v1/voice/speak")
+def speak_jarvis(payload: SpeakRequest) -> Response:
+    try:
+        wav_bytes, used_voice = synthesize_jarvis_wav(
+            payload.text,
+            voice=payload.voice,
+            rate_wpm=payload.rate_wpm,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return Response(
+        content=wav_bytes,
+        media_type="audio/wav",
+        headers={"X-Mars-Voice": used_voice, "Cache-Control": "no-store"},
+    )
+
+
+@app.post("/api/v1/briefing")
+def generate_morning_briefing(use_model: bool = True) -> dict[str, Any]:
+    return build_morning_briefing(
+        connect_db=connect_db,
+        model_invoke=_invoke_model_gateway if (use_model and model_gateway.configured) else None,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 10: Observability Metrics
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/v1/metrics")
+def get_metrics() -> dict[str, Any]:
+    with connect_db() as connection:
+        return compute_observability_metrics(connection)
