@@ -40,11 +40,11 @@ def auth_headers(ctx: typer.Context) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"} if token else {}
 
 
-def request(ctx: typer.Context, method: str, path: str, **kwargs: Any) -> httpx.Response:
+def request(ctx: typer.Context, method: str, path: str, timeout: float = 5, **kwargs: Any) -> httpx.Response:
     url = ctx.obj["api_url"] + path
     headers = {**auth_headers(ctx), **kwargs.pop("headers", {})}
     try:
-        response = httpx.request(method, url, timeout=5, headers=headers, **kwargs)
+        response = httpx.request(method, url, timeout=timeout, headers=headers, **kwargs)
         response.raise_for_status()
         return response
     except httpx.HTTPStatusError as exc:
@@ -128,6 +128,83 @@ def list_agents(ctx: typer.Context) -> None:
 def list_capabilities(ctx: typer.Context) -> None:
     """List current system capabilities and their readiness."""
     display_registry(ctx, "/api/v1/capabilities", "M.A.R.S capabilities")
+
+
+@capability_app.command("discover")
+def discover_capabilities_cmd(
+    ctx: typer.Context,
+    refresh: Annotated[bool, typer.Option("--refresh", help="Force a fresh read-only host scan.")] = False,
+) -> None:
+    """Discover runtime services, installed CLI tools, and desktop apps on the host."""
+    suffix = "?refresh=true" if refresh else ""
+    catalog = request(ctx, "GET", f"/api/v1/capabilities/discovery{suffix}", timeout=15).json()
+    summary = catalog.get("summary", {})
+    console.print(
+        f"[bold]{catalog.get('host_os', 'Host')} ({catalog.get('host_arch', '')})[/bold] · "
+        f"{summary.get('available', 0)} available · {summary.get('installed', 0)} installed · "
+        f"{summary.get('not_connected', 0)} disconnected · {summary.get('missing', 0)} missing"
+    )
+    table = Table(title="M.A.R.S capability discovery")
+    table.add_column("ID", style="dim")
+    table.add_column("Name")
+    table.add_column("Category")
+    table.add_column("Status")
+    table.add_column("Risk")
+    table.add_column("Version")
+    for item in catalog.get("items", []):
+        table.add_row(
+            item["id"],
+            item["name"],
+            item["category"],
+            item["status"],
+            item["risk_level"],
+            item.get("version") or "—",
+        )
+    console.print(table)
+
+
+@app.command("audit")
+def audit_events(
+    ctx: typer.Context,
+    limit: Annotated[int, typer.Option("--limit", min=1, max=200)] = 30,
+) -> None:
+    """Show recent Supervisor, Policy Engine, and approval audit events."""
+    events = request(ctx, "GET", f"/api/v1/audit-events?limit={limit}").json()
+    if not events:
+        console.print("No audit events recorded yet.")
+        return
+    table = Table(title="M.A.R.S audit history")
+    table.add_column("Time")
+    table.add_column("Event")
+    table.add_column("Risk")
+    table.add_column("Decision")
+    table.add_column("Summary", max_width=56)
+    for event in events:
+        table.add_row(
+            event["created_at"][:19].replace("T", " "),
+            event["event_type"],
+            event.get("risk_level") or "—",
+            event.get("decision") or "—",
+            event["summary"],
+        )
+    console.print(table)
+
+
+@app.command("stop")
+def emergency_stop(
+    ctx: typer.Context,
+    reason: Annotated[str, typer.Option("--reason", help="Optional reason to record in the audit log.")] = "Paused by user via CLI.",
+) -> None:
+    """Engage the M.A.R.S emergency stop to pause planning and model requests."""
+    state = request(ctx, "POST", "/api/v1/system/emergency-stop", json={"reason": reason}).json()
+    console.print(f"[yellow]Emergency stop engaged.[/yellow] {state.get('reason', '')}")
+
+
+@app.command("resume")
+def resume_mars(ctx: typer.Context) -> None:
+    """Resume M.A.R.S after an emergency stop."""
+    request(ctx, "POST", "/api/v1/system/resume")
+    console.print("[green]M.A.R.S resumed.[/green] Planning and model requests are enabled again.")
 
 
 @integration_app.command("list")
@@ -244,15 +321,82 @@ def list_tasks(ctx: typer.Context) -> None:
 
 @task_app.command("inspect")
 def inspect_task(ctx: typer.Context, task_id: str) -> None:
-    """Show the stored details for one task."""
-    task = request(ctx, "GET", f"/api/v1/tasks/{task_id}").json()
+    """Show the stored details and plan (if any) for one task."""
+    encoded_id = quote(task_id, safe="")
+    task = request(ctx, "GET", f"/api/v1/tasks/{encoded_id}").json()
     table = Table(title=f"M.A.R.S task {task['id']}", show_header=False)
     table.add_row("Objective", task["title"])
     table.add_row("Status", task["status"])
+    table.add_row("Plan status", task.get("plan_status", "unplanned"))
+    if task.get("risk_level"):
+        table.add_row("Risk level", task["risk_level"])
     table.add_row("Assigned to", task["agent"])
     table.add_row("Created", task["created_at"])
     table.add_row("Detail", task["detail"])
     console.print(table)
+    if task.get("plan_status") == "planned":
+        try:
+            plan_detail = httpx.get(
+                ctx.obj["api_url"] + f"/api/v1/tasks/{encoded_id}/plan",
+                timeout=5,
+                headers=auth_headers(ctx),
+            )
+            if plan_detail.status_code == 200:
+                _render_plan_detail(plan_detail.json())
+        except httpx.HTTPError:
+            pass
+
+
+def _render_plan_detail(detail: dict[str, Any]) -> None:
+    plan = detail["plan"]
+    intent = plan["intent"]
+    console.print(
+        f"\n[bold]Intent:[/bold] {intent['interaction_type']} · ambiguity: {intent['ambiguity_level']} · "
+        f"overall risk: {plan['overall_risk_level']} · {plan['provider']} / {plan['model']}"
+    )
+    console.print(f"[dim]{plan['policy_summary']}[/dim]")
+    steps = Table(title="Execution plan (plan only)")
+    steps.add_column("Step")
+    steps.add_column("Role")
+    steps.add_column("Risk")
+    steps.add_column("Policy")
+    steps.add_column("Capability")
+    steps.add_column("Title", max_width=44)
+    for node in detail.get("nodes", []):
+        cap = f"{node['required_capability']} ({node['capability_status']})" if node.get("required_capability") else "—"
+        steps.add_row(
+            node["step_key"],
+            node["agent_role"],
+            node["risk_level"],
+            node["policy_decision"],
+            cap,
+            node["title"],
+        )
+    console.print(steps)
+
+
+@task_app.command("plan")
+def plan_task(
+    ctx: typer.Context,
+    objective: str,
+    project_id: Annotated[str | None, typer.Option("--project", help="Optional project ID to link.")] = None,
+    include_preferences: Annotated[bool, typer.Option("--include-preferences", help="Explicitly include personal preferences in planning context.")] = False,
+    include_project_memory: Annotated[bool, typer.Option("--include-project-memory", help="Explicitly include project memories in planning context.")] = False,
+) -> None:
+    """Create a task and ask the Supervisor to produce a policy-checked DAG plan."""
+    payload = {
+        "objective": objective,
+        "project_id": project_id,
+        "include_personal_preferences": include_preferences,
+        "include_project_memory": include_project_memory,
+    }
+    detail = request(ctx, "POST", "/api/v1/tasks/plan", json=payload, timeout=60).json()
+    task = detail["task"]
+    console.print(f"[green]Planned[/green] {task['id']}: {task['title']}")
+    _render_plan_detail(detail)
+    approvals = detail.get("approvals_created", [])
+    if approvals:
+        console.print(f"[yellow]{len(approvals)} approval request(s) queued in the approval inbox.[/yellow]")
 
 
 @task_app.command("cancel")
