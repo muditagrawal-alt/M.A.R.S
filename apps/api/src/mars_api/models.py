@@ -122,6 +122,7 @@ class ModelProviderError(Exception):
 def is_connection_failure(error: Exception) -> bool:
     retryable_names = {
         "APIConnectionError",
+        "APITimeoutError",
         "ConnectError",
         "ConnectTimeout",
         "ReadTimeout",
@@ -149,7 +150,8 @@ class GeminiProvider:
                 self._client = genai.Client(
                     api_key=self.api_key,
                     http_options=genai.types.HttpOptions(
-                        retry_options=genai.types.HttpRetryOptions(attempts=2)
+                        timeout=30_000,
+                        retry_options=genai.types.HttpRetryOptions(attempts=2),
                     ),
                 )
             request = {
@@ -226,6 +228,7 @@ class GroqProvider:
             headers={
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
+                "User-Agent": "mars-local-api/0.1",
             },
             method="POST",
         )
@@ -273,7 +276,7 @@ class ModelGateway:
     def __init__(
         self,
         api_key: str | None,
-        model: str = "gemini-3.8-flash",
+        model: str = "gemini-3.5-flash-lite",
         max_output_tokens: int = 1024,
         provider: ModelProvider | None = None,
         fallback_provider: ModelProvider | None = None,
@@ -283,8 +286,8 @@ class ModelGateway:
         primary_provider_name: Literal["gemini", "nvidia"] = "gemini",
         gemini_configured: bool | None = None,
         nvidia_configured: bool | None = None,
-        gemini_model: str = "gemini-3.8-flash",
-        nvidia_model: str = "meta/llama-3.1-70b-instruct",
+        gemini_model: str = "gemini-3.5-flash-lite",
+        nvidia_model: str = "nvidia/nemotron-3.5-lightning-30b-a3b",
         gemini_provider: ModelProvider | None = None,
     ) -> None:
         self.model = model
@@ -339,8 +342,8 @@ class ModelGateway:
             primary_provider_name = "gemini"
         gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
         nvidia_key = os.getenv("NVIDIA_API_KEY", "").strip()
-        gemini_model = os.getenv("MARS_GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
-        nvidia_model = os.getenv("MARS_NVIDIA_MODEL", "meta/llama-3.1-70b-instruct").strip() or "meta/llama-3.1-70b-instruct"
+        gemini_model = os.getenv("MARS_GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+        nvidia_model = os.getenv("MARS_NVIDIA_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b").strip() or "nvidia/nemotron-3.5-lightning-30b-a3b"
         model = nvidia_model if primary_provider_name == "nvidia" else gemini_model
         return cls(
             api_key=(nvidia_key if primary_provider_name == "nvidia" else gemini_key) or None,
