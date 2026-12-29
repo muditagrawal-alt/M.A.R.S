@@ -344,7 +344,8 @@ def test_supervisor_plan_endpoint_persists_dag_policy_approvals_and_audit(tmp_pa
 
         approved = client.post(f"/api/v1/approval-requests/{approval_id}/approve")
         assert approved.status_code == 200
-        assert approved.json()["consumed_at"] is not None
+        assert approved.json()["status"] == "approved"
+        assert approved.json()["consumed_at"] is None
 
         fetched_plan = client.get(f"/api/v1/tasks/{task_id}/plan").json()
         fetched_s3 = next(n for n in fetched_plan["nodes"] if n["step_key"] == "s3")
