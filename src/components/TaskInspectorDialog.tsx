@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import {
   CheckCircle,
   Paperclip,
+  Play,
   ShieldCheck,
   Sparkle,
   WarningCircle,
@@ -10,6 +11,7 @@ import {
 import {
   deleteMarsTaskAttachment,
   downloadMarsTaskAttachment,
+  executeMarsTask,
   getMarsTaskAttachments,
   getMarsTaskPlan,
   planExistingMarsTask,
@@ -64,6 +66,7 @@ export function TaskInspectorDialog({
   const [loadingPlan, setLoadingPlan] = useState(false)
   const [planError, setPlanError] = useState('')
   const [generating, setGenerating] = useState(false)
+  const [executing, setExecuting] = useState(false)
   const [attachments, setAttachments] = useState<ApiTaskAttachment[]>([])
   const [uploading, setUploading] = useState(false)
 
@@ -168,6 +171,23 @@ export function TaskInspectorDialog({
       setPlanError(error instanceof Error ? error.message : 'The Supervisor could not generate a plan.')
     } finally {
       setGenerating(false)
+    }
+  }
+
+  const runPlan = async () => {
+    if (!task || executing) return
+    setExecuting(true)
+    setPlanError('')
+    try {
+      const result = await executeMarsTask(task.id)
+      const refreshed = await getMarsTaskPlan(task.id)
+      setPlanDetail(refreshed)
+      onPlanned(refreshed)
+      onToast(result.detail)
+    } catch (error) {
+      setPlanError(error instanceof Error ? error.message : 'Execution failed.')
+    } finally {
+      setExecuting(false)
     }
   }
 
@@ -308,8 +328,19 @@ export function TaskInspectorDialog({
 
                 <section className="inspector-section">
                   <div className="inspector-section-title">
-                    <h2>Execution plan (DAG · plan only)</h2>
+                    <h2>Execution plan (DAG)</h2>
                     <span className="soft-count">{String(planDetail.nodes.length).padStart(2, '0')}</span>
+                    {task.status !== 'Cancelled' && task.status !== 'Complete' && (
+                      <button
+                        type="button"
+                        className="inspector-primary-btn"
+                        disabled={apiState !== 'connected' || !modelConfigured || emergencyStopped || executing}
+                        onClick={() => void runPlan()}
+                      >
+                        <Play size={13} />
+                        {executing ? 'Running…' : planDetail.nodes.some((n) => n.status === 'completed') ? 'Resume plan' : 'Execute plan'}
+                      </button>
+                    )}
                   </div>
                   <p className="inspector-lead">{planDetail.plan.plan_summary}</p>
                   <ol className="dag-list">
@@ -336,11 +367,14 @@ export function TaskInspectorDialog({
                           <span><CheckCircle size={13} />Verify: {node.verification_criteria}</span>
                           {node.approval_id && <span className="approval-ref">Approval: {node.approval_id}</span>}
                         </div>
+                        {node.output_text && (
+                          <pre className="node-output">{node.output_text}</pre>
+                        )}
                       </li>
                     ))}
                   </ol>
                   <p className="inspector-footnote">
-                    Generated via {planDetail.plan.provider} · {planDetail.plan.model}. Plans do not execute tasks in this phase.
+                    Generated via {planDetail.plan.provider} · {planDetail.plan.model}. Steps run via specialist agents and the Tool Broker; R3 steps pause for approval and R4 steps remain blocked.
                   </p>
                 </section>
               </>
