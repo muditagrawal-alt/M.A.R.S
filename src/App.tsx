@@ -175,6 +175,7 @@ function App() {
   const [autoSpeakReplies, setAutoSpeakReplies] = useState(true)
   const [wakeArmed, setWakeArmed] = useState(false)
   const [wakeCapturing, setWakeCapturing] = useState(false)
+  const [loginItemEnabled, setLoginItemEnabled] = useState(false)
   const [smartTranscript, setSmartTranscript] = useState('')
   const [smartReply, setSmartReply] = useState('')
   const [isSmartRouting, setIsSmartRouting] = useState(false)
@@ -430,6 +431,14 @@ function App() {
         cleanups.push(await listen('mars-open-skydive', () => {
           setPage('skydive')
         }))
+        // Sync current native wake & login-item state on launch (auto-armed at startup once authorized).
+        const status = await invoke<{ armed: boolean; capturing: boolean }>('get_wake_status').catch(() => null)
+        if (status) {
+          setWakeArmed(status.armed)
+          setWakeCapturing(status.capturing)
+        }
+        const loginOn = await invoke<boolean>('get_login_item_status').catch(() => false)
+        setLoginItemEnabled(Boolean(loginOn))
       } catch {
         // Ignore when event permissions are unavailable.
       }
@@ -438,6 +447,24 @@ function App() {
       cleanups.forEach((fn) => fn())
     }
   }, [])
+
+  const toggleLoginItem = async () => {
+    if (!isTauri()) {
+      notify('Launch at Login is only available in the standalone M.A.R.S Mac app.')
+      return
+    }
+    try {
+      const enabled = loginItemEnabled
+        ? await invoke<boolean>('disable_login_item')
+        : await invoke<boolean>('enable_login_item')
+      setLoginItemEnabled(Boolean(enabled))
+      notify(enabled
+        ? 'M.A.R.S will now start silently in the menu bar at Mac login and listen for "Mars" even when the window is closed.'
+        : 'Launch at Login disabled.')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Could not update Launch at Login.')
+    }
+  }
 
   // Web Speech fallback wake-word listener when running in browser preview.
   const toggleWakeListener = async () => {
@@ -483,7 +510,7 @@ function App() {
     recognition.onresult = (event) => {
       const results = event.results
       const latest = results[results.length - 1]?.[0]?.transcript || ''
-      const match = /\b(?:hey\s+|ok(?:ay)?\s+)?(?:mars|m\.a\.r\.s\.?)\b[,:\s]*(.*)$/i.exec(latest)
+      const match = /\b(?:excuse\s+me\s+|good\s+(?:morning|evening)\s+|wake\s+up\s+|hey\s+|hi\s+|hello\s+|yo\s+|ok(?:ay)?\s+)?(?:mars|marz|marrs|m\.a\.r\.s\.?)\b[,:;.!?\s]*(.*)$/i.exec(latest)
       if (wakePhaseRef.current === 'standby' && match) {
         wakePhaseRef.current = 'capturing'
         setWakeCapturing(true)
@@ -1166,6 +1193,8 @@ function App() {
             silenceDelayMs={silenceDelayMs}
             wakeArmed={wakeArmed}
             wakeCapturing={wakeCapturing}
+            loginItemEnabled={loginItemEnabled}
+            onToggleLoginItem={() => void toggleLoginItem()}
             motionPaused={motionPaused}
             draftSource={inputSourceRef.current}
             onLocaleChange={setSpeechLocale}
@@ -1528,6 +1557,8 @@ function VoiceScreen({
   silenceDelayMs,
   wakeArmed,
   wakeCapturing,
+  loginItemEnabled,
+  onToggleLoginItem,
   motionPaused,
   draftSource,
   onLocaleChange,
@@ -1560,6 +1591,8 @@ function VoiceScreen({
   silenceDelayMs: number
   wakeArmed: boolean
   wakeCapturing: boolean
+  loginItemEnabled: boolean
+  onToggleLoginItem: () => void
   motionPaused: boolean
   draftSource: 'voice' | 'text'
   onLocaleChange: (locale: string) => void
@@ -1610,6 +1643,9 @@ function VoiceScreen({
           </button>
           <button type="button" className={'voice-start-button' + (wakeArmed ? ' active' : '')} onClick={onToggleWake}>
             <Waveform size={18} />{wakeArmed ? 'Disarm wake word ("MARS")' : 'Arm always-on wake word ("MARS")'}
+          </button>
+          <button type="button" className={'voice-start-button' + (loginItemEnabled ? ' active' : '')} onClick={onToggleLoginItem}>
+            <Lightning size={18} />{loginItemEnabled ? 'Background at Mac login: ON' : 'Enable background listening at Mac login'}
           </button>
           <label className="speech-locale-control">
             <span>Auto-execute silence ({(silenceDelayMs / 1000).toFixed(1)} s)</span>
