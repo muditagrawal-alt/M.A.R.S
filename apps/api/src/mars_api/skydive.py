@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
@@ -13,6 +14,25 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 
 from mars_api.policy import RiskLevel, classify_step_risk, wrap_untrusted_data
+
+
+_SKYDIVE_R3_RE = re.compile(
+    r"\b(delete|remove|trash|erase|uninstall|password|passkey|credential|secret|payment|pay|checkout|transfer|send|email|message|publish|deploy|empty\s+trash)\b",
+    re.IGNORECASE,
+)
+
+
+def _classify_skydive_risk(title: str, description: str, target: str, hint: RiskLevel) -> RiskLevel:
+    risk = classify_step_risk(
+        title=title,
+        description=description,
+        action_target=target,
+        required_capability="skydive",
+        model_risk_hint=hint,
+    )
+    if risk in {"R0", "R1", "R2"} and _SKYDIVE_R3_RE.search(f"{title} {description} {target}"):
+        return "R3"
+    return risk
 
 
 class SkydiveStatus(BaseModel):
@@ -371,12 +391,11 @@ def propose_skydive_action(
     hint = str(parsed.get("risk_hint") or "R2")
     if hint not in {"R0", "R1", "R2", "R3", "R4"}:
         hint = "R2"
-    risk_level: RiskLevel = classify_step_risk(
-        title=label,
-        description=f"{reason} {parsed.get('text', '')} {parsed.get('app_name', '')}",
-        action_target=str(parsed.get("app_name") or status.frontmost_app),
-        required_capability="skydive",
-        model_risk_hint=hint,  # type: ignore[arg-type]
+    risk_level: RiskLevel = _classify_skydive_risk(
+        label,
+        f"{reason} {parsed.get('text', '')} {parsed.get('app_name', '')}",
+        str(parsed.get("app_name") or status.frontmost_app),
+        hint,  # type: ignore[arg-type]
     )
     proposal_id = "ACT-" + uuid4().hex[:10].upper()
     with connect_db() as connection:
@@ -425,12 +444,11 @@ def execute_skydive_action(
     with connect_db() as connection:
         if emergency_stop_checker(connection):
             raise PermissionError("M.A.R.S is paused by emergency stop.")
-    effective_risk = classify_step_risk(
-        title=payload.label or payload.action,
-        description=f"{payload.text} {payload.app_name} {payload.key}",
-        action_target=payload.app_name or payload.action,
-        required_capability="skydive",
-        model_risk_hint=payload.risk_level,
+    effective_risk = _classify_skydive_risk(
+        payload.label or payload.action,
+        f"{payload.text} {payload.app_name} {payload.key}",
+        payload.app_name or payload.action,
+        payload.risk_level,
     )
     if effective_risk == "R4":
         raise PermissionError("Blocked by policy: R4 computer-use actions are prohibited.")
