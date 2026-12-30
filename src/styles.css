@@ -992,6 +992,16 @@ dialog::backdrop { background: rgba(1, 5, 11, 0.72); backdrop-filter: blur(4px);
 .metrics-strip strong { color: var(--cyan); font-family: var(--mono); font-size: 15px; }
 .metrics-strip span { color: var(--muted); font-family: var(--mono); font-size: 8px; text-transform: uppercase; letter-spacing: .06em; }
 
+/* Studio, External Tool Supervisor, DaVinci Cinema & Reference Analyzer */
+.studio-dispatch-form { display: grid; gap: 10px; margin-top: 12px; }
+.studio-form-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.studio-form-row input { flex: 1; min-width: 180px; height: 34px; border: 1px solid var(--line); border-radius: 5px; padding: 0 11px; background: rgba(2, 12, 22, 0.85); color: var(--ink); font-size: 10.5px; }
+.studio-tools-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; margin-top: 12px; }
+.studio-tools-grid .ops-item { margin-top: 0; }
+.studio-card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin-top: 4px; }
+.studio-selected { border-color: var(--cyan); box-shadow: 0 0 14px rgba(44, 230, 255, 0.22); }
+.studio-upload-label { cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
+
 .toast {
   position: fixed;
   z-index: 30;
