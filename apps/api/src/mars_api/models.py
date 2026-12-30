@@ -180,19 +180,84 @@ class GeminiProvider:
         except ModelProviderError:
             raise
         except Exception as exc:
-            status_code = getattr(exc, "status_code", None)
-            response = getattr(exc, "response", None)
-            if status_code is None and response is not None:
-                status_code = getattr(response, "status_code", None)
-            try:
-                status_code = int(status_code) if status_code is not None else None
-            except (TypeError, ValueError):
-                status_code = None
-            retryable = status_code in {408, 409, 429, 500, 502, 503, 504} or isinstance(
-                exc, (TimeoutError, ConnectionError, OSError)
-            ) or is_connection_failure(exc)
             raise ModelProviderError(
-                "Gemini request failed.", status_code=status_code, retryable=retryable
+                "Gemini request failed.", status_code=self._status_code(exc), retryable=self._is_retryable(exc)
+            ) from exc
+
+    def _status_code(self, exc: Exception) -> int | None:
+        status_code = getattr(exc, "status_code", None)
+        response = getattr(exc, "response", None)
+        if status_code is None and response is not None:
+            status_code = getattr(response, "status_code", None)
+        try:
+            return int(status_code) if status_code is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    def _is_retryable(self, exc: Exception) -> bool:
+        status_code = self._status_code(exc)
+        return (
+            status_code in {408, 409, 429, 500, 502, 503, 504}
+            or isinstance(exc, (TimeoutError, ConnectionError, OSError))
+            or is_connection_failure(exc)
+        )
+
+    def generate_vision(
+        self,
+        prompt: str,
+        image_bytes: bytes,
+        mime_type: str,
+        model: str,
+        max_output_tokens: int,
+        response_schema: dict[str, Any] | None = None,
+    ) -> ProviderResult:
+        import base64
+
+        try:
+            from google import genai
+
+            if self._client is None:
+                self._client = genai.Client(
+                    api_key=self.api_key,
+                    http_options=genai.types.HttpOptions(
+                        timeout=30_000,
+                        retry_options=genai.types.HttpRetryOptions(attempts=2),
+                    ),
+                )
+            b64_data = base64.b64encode(image_bytes).decode("ascii")
+            request: dict[str, Any] = {
+                "model": model,
+                "input": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image", "data": b64_data, "mime_type": mime_type},
+                ],
+                "generation_config": {"max_output_tokens": max_output_tokens},
+                "store": False,
+            }
+            if response_schema is not None:
+                request["response_format"] = {
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": response_schema,
+                }
+            interaction = self._client.interactions.create(**request)
+            text = interaction.output_text
+            if not isinstance(text, str) or not text.strip():
+                raise ModelProviderError("Gemini vision returned no text output.")
+            provider_usage = getattr(interaction, "usage", None)
+            usage = TokenUsage(
+                input_tokens=int(getattr(provider_usage, "total_input_tokens", 0) or 0),
+                output_tokens=int(getattr(provider_usage, "total_output_tokens", 0) or 0),
+                total_tokens=int(getattr(provider_usage, "total_tokens", 0) or 0),
+            )
+            return ProviderResult(text=text, usage=usage)
+        except ModelProviderError:
+            raise
+        except Exception as exc:
+            raise ModelProviderError(
+                "Gemini vision request failed.",
+                status_code=self._status_code(exc),
+                retryable=self._is_retryable(exc),
             ) from exc
 
 
@@ -456,6 +521,29 @@ class ModelGateway:
         except Exception as exc:
             raise ModelProviderError("Model provider request failed.") from exc
 
+    def generate_vision(
+        self,
+        prompt: str,
+        image_bytes: bytes,
+        mime_type: str = "image/png",
+        requested_max_output_tokens: int | None = None,
+        response_schema: dict[str, Any] | None = None,
+    ) -> ProviderResult:
+        """Analyze a screen image using Gemini multimodal vision."""
+        provider = self.gemini_provider
+        if provider is None or not hasattr(provider, "generate_vision"):
+            raise ModelNotConfiguredError("Gemini vision is not configured. Set GEMINI_API_KEY in .env.")
+        max_output_tokens = self.output_token_limit(requested_max_output_tokens)
+        result = provider.generate_vision(
+            prompt,
+            image_bytes,
+            mime_type,
+            self.gemini_model,
+            max_output_tokens,
+            response_schema,
+        )
+        return ProviderResult(result.text, result.usage, "gemini", self.gemini_model)
+
     def generate_voice(
         self,
         prompt: str,
@@ -513,3 +601,26 @@ class ModelGateway:
             raise
         except Exception as exc:
             raise ModelProviderError("Model provider request failed.") from exc
+
+    def generate_vision(
+        self,
+        prompt: str,
+        image_bytes: bytes,
+        mime_type: str = "image/png",
+        requested_max_output_tokens: int | None = None,
+        response_schema: dict[str, Any] | None = None,
+    ) -> ProviderResult:
+        """Analyze a screen image using Gemini multimodal vision."""
+        provider = self.gemini_provider
+        if provider is None or not hasattr(provider, "generate_vision"):
+            raise ModelNotConfiguredError("Gemini vision is not configured. Set GEMINI_API_KEY in .env.")
+        max_output_tokens = self.output_token_limit(requested_max_output_tokens)
+        result = provider.generate_vision(
+            prompt,
+            image_bytes,
+            mime_type,
+            self.gemini_model,
+            max_output_tokens,
+            response_schema,
+        )
+        return ProviderResult(result.text, result.usage, "gemini", self.gemini_model)
