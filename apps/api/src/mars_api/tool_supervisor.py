@@ -95,12 +95,15 @@ def _list_running_processes() -> list[tuple[int, str]]:
         return []
 
 
-def _matching_pids(procs: list[tuple[int, str]], needles: list[str]) -> list[int]:
+def _matching_pids(procs: list[tuple[int, str]], needles: list[str], exclude: list[str] | None = None) -> list[int]:
     lowered = [n.lower() for n in needles]
+    excluded = [e.lower() for e in (exclude or [])]
     matched = [
         pid
         for pid, cmd in procs
-        if any(needle in cmd.lower() for needle in lowered) and "mars-experience" not in cmd.lower()
+        if any(needle in cmd.lower() for needle in lowered)
+        and "mars-experience" not in cmd.lower()
+        and not any(ex in cmd.lower() for ex in excluded)
     ]
     return matched[:8]
 
@@ -156,8 +159,9 @@ def discover_external_tools() -> list[ExternalToolInfo]:
         capabilities: list[str],
         how: str,
         risk: RiskLevel,
+        exclude: list[str] | None = None,
     ) -> ExternalToolInfo:
-        pids = _matching_pids(procs, needles)
+        pids = _matching_pids(procs, needles, exclude=exclude)
         return ExternalToolInfo(
             id=tid,
             name=name,
@@ -193,7 +197,8 @@ def discover_external_tools() -> list[ExternalToolInfo]:
             category="coding_agent",
             binary_or_app=codex_bin,
             available=codex_bin is not None,
-            needles=["/codex ", "@openai/codex"],
+            needles=["/bin/codex", "@openai/codex"],
+            exclude=["chatgpt.app"],
             mode="cli_headless",
             official_url="https://github.com/openai/codex",
             capabilities=["code_edit", "review", "test_run"],
