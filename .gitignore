@@ -4,6 +4,7 @@ dist/
 .env.*
 !.env.example
 src-tauri/target/
+src-tauri/bin/
 .DS_Store
 .venv/
 data/
