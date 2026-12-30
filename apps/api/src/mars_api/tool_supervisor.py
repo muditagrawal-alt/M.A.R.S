@@ -61,6 +61,21 @@ class ExternalToolDispatchRequest(BaseModel):
     timeout_seconds: int = Field(default=180, ge=10, le=900)
     target_url: str | None = Field(default=None, max_length=500)
     open_app: bool = True
+    approval_id: str | None = Field(default=None, max_length=80)
+
+
+_MUTATING_CLI_TOOLS = {"opencode", "codex", "claude_code", "aider"}
+_SENSITIVE_DIR_PREFIXES = ("/etc", "/System", "/usr", "/bin", "/sbin", "/var", "/private/etc", "/private/var")
+_SENSITIVE_HOME_SUBPATHS = (".ssh", ".aws", ".gnupg", ".config/gcloud", "Library/Keychains")
+_STRIPPED_ENV_KEYS = {
+    "MARS_REMOTE_API_TOKEN",
+    "GEMINI_API_KEY",
+    "NVIDIA_API_KEY",
+    "GROQ_API_KEY",
+    "OPENROUTER_API_KEY",
+    "PEXELS_API_KEY",
+    "PIXABAY_API_KEY",
+}
 
 
 _ALLOWED_HANDOFF_DOMAINS = (
@@ -368,12 +383,25 @@ def _copy_to_clipboard(text: str) -> bool:
         return False
 
 
+def _isolated_cli_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k not in _STRIPPED_ENV_KEYS}
+
+
 def _validate_cwd(cwd: str | None, fallback: Path) -> Path:
     if not cwd or not cwd.strip():
-        return fallback.resolve()
-    candidate = Path(cwd.strip()).expanduser().resolve()
+        candidate = fallback.resolve()
+    else:
+        candidate = Path(cwd.strip()).expanduser().resolve()
     if not candidate.is_dir():
         raise ValueError(f"Working directory does not exist: {candidate}")
+    cand_str = str(candidate)
+    if cand_str == "/" or any(cand_str == p or cand_str.startswith(p + "/") for p in _SENSITIVE_DIR_PREFIXES):
+        raise PermissionError(f"Working directory '{cand_str}' is blocked by security policy.")
+    home = Path.home().resolve()
+    for sub in _SENSITIVE_HOME_SUBPATHS:
+        sens = (home / sub).resolve()
+        if candidate == sens or str(candidate).startswith(str(sens) + "/"):
+            raise PermissionError("Accessing credential directories is blocked by security policy.")
     return candidate
 
 
@@ -391,7 +419,7 @@ def _build_cli_argv(tool: ExternalToolInfo, prompt: str) -> list[str]:
     if tool.id == "claude_code":
         return [binary, "-p", prompt]
     if tool.id == "aider":
-        return [binary, "--yes-always", "--message", prompt]
+        return [binary, "--no-auto-commits", "--message", prompt]
     if tool.id == "ollama":
         # Safe read-only default: ask first installed model or list models.
         listed = subprocess.run(
@@ -529,6 +557,70 @@ def dispatch_external_tool(
         assert row is not None
         return _row_to_session(row)
 
+    # HITL gate: mutating headless coding CLIs and any R3 prompt require explicit single-use bound approval.
+    needs_hitl = (tool.mode == "cli_headless" and tool.id in _MUTATING_CLI_TOOLS) or risk == "R3"
+    if tool.mode == "cli_headless" and needs_hitl:
+        from datetime import timedelta
+        from mars_api.tool_broker import compute_tool_action_hash
+
+        action_hash = compute_tool_action_hash(
+            tool_name=f"external:{tool.id}",
+            arguments={"prompt": payload.prompt, "cwd": str(cwd)},
+        )
+        if not payload.approval_id:
+            approval_id = "APR-" + uuid4().hex[:12].upper()
+            expires = (datetime.now(UTC) + timedelta(hours=24)).isoformat()
+            with connect_db() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO approval_requests
+                        (id, title, detail, source, task_id, status, created_at, updated_at,
+                         risk_level, action_hash, bound_target, expires_at, consumed_at)
+                    VALUES (?, ?, ?, 'Tool Supervisor', NULL, 'pending', ?, ?, 'R3', ?, ?, ?, NULL)
+                    """,
+                    (
+                        approval_id,
+                        f"Run {tool.name} in {cwd.name}"[:160],
+                        f"Tool: {tool.id}\nDirectory: {cwd}\nPrompt:\n{payload.prompt[:1200]}",
+                        now,
+                        now,
+                        action_hash,
+                        tool.id,
+                        expires,
+                    ),
+                )
+                audit_recorder(
+                    conn,
+                    event_type="external_tool.approval_required",
+                    actor="policy_engine",
+                    approval_id=approval_id,
+                    risk_level="R3",
+                    decision="approval_required",
+                    summary=f"Queued HITL approval {approval_id} before running {tool.name}.",
+                )
+            raise PermissionError(
+                f"HITL approval required before running {tool.name}. Approval {approval_id} queued in Approval Inbox."
+            )
+
+        with connect_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            ap_row = conn.execute(
+                "SELECT id, status, action_hash, expires_at, consumed_at FROM approval_requests WHERE id = ?",
+                (payload.approval_id,),
+            ).fetchone()
+            if ap_row is None or ap_row["status"] != "approved":
+                raise PermissionError("Provided approval_id was not found or is not approved.")
+            if ap_row["consumed_at"] is not None:
+                raise PermissionError("Approval has already been consumed (single-use policy).")
+            if ap_row["action_hash"] != action_hash:
+                raise PermissionError("Approval action hash does not match this tool, directory, and prompt.")
+            try:
+                if not ap_row["expires_at"] or datetime.fromisoformat(ap_row["expires_at"]) <= datetime.now(UTC):
+                    raise PermissionError("Approval has expired.")
+            except ValueError as exc:
+                raise PermissionError("Approval expiry is invalid.") from exc
+            conn.execute("UPDATE approval_requests SET consumed_at = ? WHERE id = ?", (now, payload.approval_id))
+
     # Headless CLI execution with background monitoring & live output tail.
     argv = _build_cli_argv(tool, payload.prompt)
     proc = subprocess.Popen(
@@ -537,6 +629,7 @@ def dispatch_external_tool(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        env=_isolated_cli_env(),
         shell=False,
         start_new_session=True,
     )
@@ -582,9 +675,13 @@ def dispatch_external_tool(
 
         deadline = time.monotonic() + payload.timeout_seconds
         timed_out = False
+        stopped_by_emergency = False
         while proc.poll() is None:
-            if time.monotonic() > deadline:
-                timed_out = True
+            with connect_db() as check_conn:
+                if emergency_stop_checker(check_conn):
+                    stopped_by_emergency = True
+            if stopped_by_emergency or time.monotonic() > deadline:
+                timed_out = not stopped_by_emergency
                 try:
                     os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
                 except OSError:
@@ -612,11 +709,17 @@ def dispatch_external_tool(
             cur = c.execute("SELECT status FROM external_tool_sessions WHERE id = ?", (session_id,)).fetchone()
             if cur is not None and cur["status"] == "cancelled":
                 return
-            status: SessionStatus = "succeeded" if (not timed_out and rc == 0) else "failed"
+            status: SessionStatus = (
+                "cancelled" if stopped_by_emergency else ("succeeded" if (not timed_out and rc == 0) else "failed")
+            )
             end_summary = (
-                f"{tool.name} timed out after {payload.timeout_seconds}s."
-                if timed_out
-                else f"{tool.name} finished with exit code {rc}."
+                f"{tool.name} halted because emergency stop was engaged."
+                if stopped_by_emergency
+                else (
+                    f"{tool.name} timed out after {payload.timeout_seconds}s."
+                    if timed_out
+                    else f"{tool.name} finished with exit code {rc}."
+                )
             )
             c.execute(
                 """
