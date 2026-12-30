@@ -91,6 +91,14 @@ def _resolve_contained(root: Path, relative_path: str) -> Path:
     return candidate
 
 
+def _is_forbidden_workspace_path(path: Path) -> bool:
+    for part in path.parts:
+        low = part.lower()
+        if low == ".git" or low == ".env" or (low.startswith(".env.") and low != ".env.example"):
+            return True
+    return False
+
+
 def _validate_public_url(url: str) -> str:
     parsed = urlparse(url.strip())
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
@@ -104,6 +112,8 @@ def _validate_public_url(url: str) -> str:
         raise ValueError("Could not resolve host.") from exc
     for info in infos:
         addr = ipaddress.ip_address(info[4][0])
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
         if (
             addr.is_private
             or addr.is_loopback
@@ -208,6 +218,8 @@ def register_builtin_connectors(
         if not rel:
             raise ValueError("path is required.")
         target = _resolve_contained(workspace_dir, rel)
+        if _is_forbidden_workspace_path(target):
+            raise ValueError("Deleting .env or .git paths inside the workspace is blocked by policy.")
         if not target.is_file():
             raise FileNotFoundError(f"Workspace file not found: {rel}")
         data = target.read_bytes()[:65_536]
@@ -221,6 +233,8 @@ def register_builtin_connectors(
         if len(content.encode("utf-8")) > 512_000:
             raise ValueError("Draft file exceeds 512 KB limit.")
         target = _resolve_contained(workspace_dir, rel)
+        if _is_forbidden_workspace_path(target):
+            raise ValueError("Writing .env or .git paths inside the workspace is blocked by policy.")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
         return {"path": rel, "size_bytes": target.stat().st_size, "saved": True}
@@ -230,6 +244,8 @@ def register_builtin_connectors(
         if not rel:
             raise ValueError("path is required.")
         target = _resolve_contained(workspace_dir, rel)
+        if _is_forbidden_workspace_path(target):
+            raise ValueError("Deleting .env or .git paths inside the workspace is blocked by policy.")
         if not target.is_file():
             raise FileNotFoundError(f"Workspace file not found: {rel}")
         target.unlink()
