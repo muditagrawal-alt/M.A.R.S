@@ -165,6 +165,18 @@ def _probe_meta(path: Path) -> tuple[float | None, int | None, int | None]:
         return None, None, None
 
 
+def _validate_ref_signature(ext: str, content: bytes) -> bool:
+    if ext == ".png":
+        return content.startswith(b"\x89PNG\r\n\x1a\n")
+    if ext in {".jpg", ".jpeg"}:
+        return content.startswith(b"\xff\xd8\xff")
+    if ext == ".pdf":
+        return content.startswith(b"%PDF-")
+    if ext == ".webp":
+        return len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP"
+    return True
+
+
 def save_reference_media(
     *,
     filename: str,
@@ -180,6 +192,8 @@ def save_reference_media(
     ext = Path(safe_name).suffix.lower()
     if ext not in _ALLOWED_REF_EXTS:
         raise ValueError(f"Unsupported reference file type: {ext or 'none'}")
+    if not _validate_ref_signature(ext, content):
+        raise ValueError(f"File content does not match the {ext} format.")
 
     ref_dir = (data_dir / "reference-media").resolve()
     ref_dir.mkdir(parents=True, exist_ok=True)
