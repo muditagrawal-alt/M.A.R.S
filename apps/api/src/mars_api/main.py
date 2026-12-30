@@ -116,6 +116,17 @@ from mars_api.smart_command import (
     SmartCommandResponse,
     route_smart_command,
 )
+from mars_api.self_reflection import (
+    ImprovementProposalRecord,
+    ReflectionRunRequest,
+    approve_and_apply_proposal,
+    ensure_reflection_tables,
+    get_active_lessons,
+    get_custom_agents,
+    get_evolution_status,
+    reject_proposal,
+    run_self_reflection,
+)
 from mars_api.research import (
     ResearchFindingRecord,
     ResearchRequest,
@@ -872,6 +883,7 @@ def initialize_db() -> None:
             )
             """
         )
+        ensure_reflection_tables(connection)
         connection.execute("UPDATE tasks SET agent = 'Not assigned' WHERE agent = 'Supervisor'")
 
 
@@ -2301,6 +2313,7 @@ def _run_supervisor_planning(
         objective=objective,
         context_text=context_text,
         catalog=catalog,
+        learned_lessons=[lesson.lesson for lesson in get_active_lessons(connect_db, limit=8)],
     )
     generation = _invoke_model_gateway(
         prompt=prompt,
@@ -3045,7 +3058,23 @@ class CodingWorkspaceCreate(BaseModel):
 
 @app.get("/api/v1/agents/manifests", response_model=list[AgentManifest])
 def get_agent_manifests() -> list[AgentManifest]:
-    return list(SPECIALIST_AGENTS)
+    custom = [
+        AgentManifest(
+            id=a.id,
+            name=a.name,
+            role=a.role,
+            description=a.description,
+            accepted_tasks=a.accepted_tasks,
+            allowed_tools=a.allowed_tools,
+            model_profile=a.model_profile,
+            max_risk_autonomous=a.max_risk_autonomous,
+            timeout_seconds=120,
+            max_iterations=5,
+            health="ready",
+        )
+        for a in get_custom_agents(connect_db)
+    ]
+    return [*SPECIALIST_AGENTS, *custom]
 
 
 @app.get("/api/v1/agents/coding-adapters")
@@ -3100,7 +3129,7 @@ def delete_coding_workspace(workspace_id: str) -> Response:
 @app.post("/api/v1/tasks/{task_id}/execute")
 async def execute_planned_task(task_id: str) -> dict[str, Any]:
     try:
-        return await execute_task_dag(
+        result = await execute_task_dag(
             task_id=task_id,
             broker=get_tool_broker(),
             connect_db=connect_db,
@@ -3115,6 +3144,24 @@ async def execute_planned_task(task_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=423, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    # Automatically self-reflect after every task execution without failing the task result.
+    try:
+        reflection = run_self_reflection(
+            trigger=f"post_task:{task_id}",
+            task_id=task_id,
+            connect_db=connect_db,
+            broker=get_tool_broker(),
+            audit_recorder=record_audit_event,
+            model_invoke=_invoke_model_gateway if (result.get("failed") or result.get("has_blocked")) else None,
+        )
+        result["reflection"] = reflection["reflection"]
+        result["upgrade_proposals_created"] = len(reflection["proposals_created"])
+        if reflection["proposals_created"]:
+            await event_hub.broadcast({"type": "approval.created", "source": "self_reflection"})
+    except Exception:
+        pass
+    return result
 
 
 @app.get("/api/v1/agent-runs", response_model=list[AgentRunRecord])
@@ -3939,3 +3986,88 @@ def analyze_references_endpoint(payload: ReferenceAnalyzeRequest) -> ReferenceAn
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# ---------------------------------------------------------------------------
+# Self-Reflection & HITL Capability Evolution Loop
+# ---------------------------------------------------------------------------
+
+
+def _read_emergency_stop_flag() -> bool:
+    with connect_db() as conn:
+        return _read_emergency_stop(conn)[0]
+
+
+@app.get("/api/v1/reflections/status")
+def reflections_status() -> dict[str, Any]:
+    return get_evolution_status(connect_db)
+
+
+@app.post("/api/v1/reflections/run")
+async def reflections_run(payload: ReflectionRunRequest) -> dict[str, Any]:
+    use_model = payload.use_model and model_gateway.configured and not _read_emergency_stop_flag()
+    result = run_self_reflection(
+        trigger="manual" if not payload.task_id else f"manual:{payload.task_id}",
+        task_id=payload.task_id,
+        connect_db=connect_db,
+        broker=get_tool_broker(),
+        audit_recorder=record_audit_event,
+        model_invoke=_invoke_model_gateway if use_model else None,
+    )
+    if result["proposals_created"]:
+        await event_hub.broadcast({"type": "approval.created", "source": "self_reflection"})
+    return result
+
+
+@app.post("/api/v1/reflections/proposals/{proposal_id}/approve-and-apply", response_model=ImprovementProposalRecord)
+async def reflections_approve_and_apply(proposal_id: str) -> ImprovementProposalRecord:
+    try:
+        record = approve_and_apply_proposal(
+            proposal_id=proposal_id,
+            connect_db=connect_db,
+            broker=get_tool_broker(),
+            emergency_stop_checker=lambda conn: _read_emergency_stop(conn)[0],
+            audit_recorder=record_audit_event,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=423, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await event_hub.broadcast({"type": "approval.updated", "source": "self_reflection", "proposal_id": proposal_id})
+    return record
+
+
+@app.post("/api/v1/reflections/proposals/{proposal_id}/reject", response_model=ImprovementProposalRecord)
+async def reflections_reject(proposal_id: str) -> ImprovementProposalRecord:
+    try:
+        record = reject_proposal(
+            proposal_id=proposal_id,
+            connect_db=connect_db,
+            audit_recorder=record_audit_event,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await event_hub.broadcast({"type": "approval.updated", "source": "self_reflection", "proposal_id": proposal_id})
+    return record
+
+
+@app.delete("/api/v1/reflections/lessons/{lesson_id}", status_code=204)
+def reflections_delete_lesson(lesson_id: str) -> Response:
+    with connect_db() as conn:
+        ensure_reflection_tables(conn)
+        cur = conn.execute("DELETE FROM reflection_lessons WHERE id = ?", (lesson_id,))
+    if cur.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Lesson not found.")
+    return Response(status_code=204)
+
+
+@app.delete("/api/v1/reflections/custom-agents/{agent_id}", status_code=204)
+def reflections_delete_custom_agent(agent_id: str) -> Response:
+    with connect_db() as conn:
+        ensure_reflection_tables(conn)
+        cur = conn.execute("DELETE FROM custom_agents WHERE id = ?", (agent_id,))
+    if cur.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Custom agent not found.")
+    return Response(status_code=204)
