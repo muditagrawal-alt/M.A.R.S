@@ -1069,6 +1069,14 @@ async def lifespan(_: FastAPI):
     yield
 
 
+ALLOWED_BROWSER_ORIGINS = {
+    "http://127.0.0.1:1420",
+    "http://localhost:1420",
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+}
+
 app = FastAPI(
     title="M.A.R.S Local API",
     version="0.1.0",
@@ -1077,13 +1085,7 @@ app = FastAPI(
 )
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://127.0.0.1:1420",
-        "http://localhost:1420",
-        "tauri://localhost",
-        "http://tauri.localhost",
-        "https://tauri.localhost",
-    ],
+    allow_origins=sorted(ALLOWED_BROWSER_ORIGINS),
     allow_credentials=False,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization"],
@@ -1101,6 +1103,12 @@ async def authorize_remote_http(request: Request, call_next):
             status_code=401 if token_configured else 403,
             content={"detail": "Authentication required." if token_configured else "Remote API access is disabled."},
             headers={"WWW-Authenticate": "Bearer"} if token_configured else None,
+        )
+    origin = request.headers.get("Origin")
+    if origin and request.method in {"POST", "PUT", "PATCH", "DELETE"} and origin.rstrip("/") not in ALLOWED_BROWSER_ORIGINS:
+        return JSONResponse(
+            status_code=403,
+            content={"detail": "Cross-origin state-changing requests are blocked by security policy."},
         )
     return await call_next(request)
 
@@ -1463,8 +1471,8 @@ async def resolve_approval_request(approval_id: str, decision: Literal["approved
             try:
                 if datetime.fromisoformat(expires_at) <= datetime.now(UTC):
                     raise HTTPException(status_code=409, detail="This approval request has expired.")
-            except ValueError:
-                pass
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail="This approval request has an invalid expiry timestamp.") from exc
         consumed_value = updated_at if decision == "rejected" else None
         connection.execute(
             "UPDATE approval_requests SET status = ?, updated_at = ?, consumed_at = ? WHERE id = ?",
@@ -3054,6 +3062,7 @@ def list_coding_workspaces() -> list[CodingWorkspaceRecord]:
 
 @app.post("/api/v1/coding-workspaces", response_model=CodingWorkspaceRecord, status_code=201)
 def create_coding_workspace(payload: CodingWorkspaceCreate) -> CodingWorkspaceRecord:
+    _ensure_not_emergency_stopped()
     try:
         return create_isolated_worktree(
             project_root=PROJECT_ROOT,
@@ -3536,6 +3545,8 @@ async def execute_smart_command(
             )
 
     if mode == "tool_action":
+        from mars_api.tool_broker import compute_tool_action_hash
+
         tool_name = str(data.get("tool_name") or "").strip()
         try:
             tool_args = json.loads(data.get("tool_args_json") or "{}")
@@ -3544,17 +3555,30 @@ async def execute_smart_command(
         except json.JSONDecodeError:
             tool_args = {}
         registered = broker.get_tool(tool_name)
+        if registered is None or not registered.definition.enabled:
+            return SmartCommandResponse(
+                mode="conversation",
+                objective=objective,
+                spoken_reply=direct_reply or f"I do not have an enabled local tool named {tool_name or 'that'} right now.",
+                detail=f"Tool '{tool_name}' unavailable.",
+                risk_level="R0",
+            )
         if registered is not None:
             effective_risk = registered.definition.risk_level
+            if effective_risk == "R4":
+                return SmartCommandResponse(
+                    mode="blocked",
+                    objective=objective,
+                    spoken_reply="That tool action is blocked by safety policy.",
+                    detail=f"Blocked R4 tool {tool_name}.",
+                    risk_level="R4",
+                )
             if effective_risk == "R3" or risk_level == "R3":
                 approval_id = "APR-" + uuid4().hex[:12].upper()
                 now = datetime.now(UTC).isoformat()
-                action_hash = compute_action_hash(
-                    task_id=approval_id,
-                    step_key=tool_name,
-                    action_target=str(tool_args),
-                    required_capability=tool_name,
-                    description=objective,
+                action_hash = compute_tool_action_hash(
+                    tool_name=tool_name,
+                    arguments=tool_args,
                 )
                 with connect_db() as connection:
                     connection.execute(
@@ -3582,7 +3606,7 @@ async def execute_smart_command(
                     spoken_reply="That action requires your approval first. I have queued it in the approval inbox.",
                     detail=f"Approval {approval_id} created for {tool_name}.",
                     risk_level="R3",
-                    payload={"approval_id": approval_id, "tool_name": tool_name},
+                    payload={"approval_id": approval_id, "tool_name": tool_name, "arguments": tool_args},
                 )
 
             result = broker.execute(
@@ -3809,6 +3833,7 @@ def studio_resolve_status() -> ResolveStatus:
 
 @app.post("/api/v1/studio/open-resolve")
 def studio_open_resolve() -> dict[str, Any]:
+    _ensure_not_emergency_stopped()
     import platform as _platform
     import subprocess as _subprocess
 
@@ -3870,7 +3895,12 @@ def download_reference_media(ref_id: str) -> FileResponse:
         raise HTTPException(status_code=400, detail="Invalid storage path.") from exc
     if not target.is_file():
         raise HTTPException(status_code=404, detail="Reference file missing from storage.")
-    return FileResponse(target, media_type=row["media_type"], filename=row["filename"])
+    return FileResponse(
+        target,
+        media_type=row["media_type"],
+        filename=row["filename"],
+        headers={"X-Content-Type-Options": "nosniff"},
+    )
 
 
 @app.delete("/api/v1/references/{ref_id}", status_code=204)
