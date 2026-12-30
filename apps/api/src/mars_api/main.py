@@ -48,6 +48,33 @@ from mars_api.creative import (
     build_morning_briefing,
     generate_creative_brief,
 )
+from mars_api.free_resources import FreeResourceEntry, list_free_resources
+from mars_api.media_reference import (
+    MAX_REFERENCE_BYTES,
+    ReferenceAnalyzeRequest,
+    ReferenceAnalyzeResponse,
+    ReferenceMediaRecord,
+    analyze_and_deliver_references,
+    list_reference_media,
+    save_reference_media,
+)
+from mars_api.tool_supervisor import (
+    ExternalToolDispatchRequest,
+    ExternalToolInfo,
+    ExternalToolSessionRecord,
+    cancel_external_session,
+    complete_external_session,
+    discover_external_tools,
+    dispatch_external_tool,
+    list_external_sessions,
+)
+from mars_api.video_editor import (
+    CinematicEditRequest,
+    CinematicEditResult,
+    ResolveStatus,
+    probe_davinci_resolve,
+    render_cinematic_edit,
+)
 from mars_api.extensions import (
     ExtensionProposalRecord,
     VERIFIED_EXTENSIONS,
@@ -804,6 +831,44 @@ def initialize_db() -> None:
                 storage_key TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS external_tool_sessions (
+                id TEXT PRIMARY KEY,
+                tool_id TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                cwd TEXT,
+                status TEXT NOT NULL,
+                pid INTEGER,
+                stdout_tail TEXT NOT NULL,
+                stderr_tail TEXT NOT NULL,
+                exit_code INTEGER,
+                clipboard_copied INTEGER NOT NULL DEFAULT 0,
+                summary TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                finished_at TEXT
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS reference_media (
+                id TEXT PRIMARY KEY,
+                filename TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                duration_seconds REAL,
+                width INTEGER,
+                height INTEGER,
+                sha256 TEXT NOT NULL,
+                storage_key TEXT NOT NULL,
+                created_at TEXT NOT NULL
             )
             """
         )
@@ -3618,3 +3683,229 @@ async def execute_smart_command(
         detail=f"Answered via {routed['provider']} ({routed['model']}).",
         risk_level="R0",
     )
+
+
+# ---------------------------------------------------------------------------
+# Free Resources Directory, External Tool Supervisor, DaVinci Studio & Reference Analyzer
+# ---------------------------------------------------------------------------
+
+
+def _invoke_multimodal_gateway(
+    *,
+    prompt: str,
+    media_parts: list[tuple[bytes, str]],
+    requested_max_output_tokens: int | None = 1400,
+    response_schema: dict[str, Any] | None = None,
+) -> GenerateResponse:
+    _ensure_not_emergency_stopped()
+    request_id = "MM-" + uuid4().hex[:12].upper()
+    created_at = datetime.now(UTC).isoformat()
+    max_output_tokens = model_gateway.output_token_limit(requested_max_output_tokens)
+    reserved_tokens = 1200 * max(1, len(media_parts)) + max_output_tokens
+    with model_generation_lock:
+        usage_today = get_today_model_usage()
+        if int(usage_today["total_tokens"]) + reserved_tokens > model_gateway.daily_token_limit:
+            raise HTTPException(status_code=429, detail="The daily model token allowance is exhausted.")
+        try:
+            result = model_gateway.generate_multimodal(
+                prompt=prompt,
+                media_parts=media_parts,
+                requested_max_output_tokens=max_output_tokens,
+                response_schema=response_schema,
+            )
+        except ModelNotConfiguredError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except ModelProviderError as exc:
+            raise HTTPException(status_code=503 if exc.retryable else 502, detail=str(exc)) from exc
+        usage_estimated = result.usage.total_tokens == 0
+        usage = result.usage
+        if usage_estimated:
+            in_est = 1200 * max(1, len(media_parts))
+            usage = TokenUsage(input_tokens=in_est, output_tokens=max_output_tokens, total_tokens=in_est + max_output_tokens)
+        with connect_db() as connection:
+            connection.execute(
+                """
+                INSERT INTO model_usage
+                    (request_id, provider, model, input_tokens, output_tokens, total_tokens, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (request_id, result.provider, result.model, usage.input_tokens, usage.output_tokens, usage.total_tokens, created_at),
+            )
+    return GenerateResponse(
+        request_id=request_id,
+        provider=result.provider,
+        model=result.model,
+        text=result.text,
+        structured_data=None,
+        usage=usage,
+        usage_estimated=usage_estimated,
+        created_at=created_at,
+    )
+
+
+@app.get("/api/v1/resources/free", response_model=list[FreeResourceEntry])
+def get_free_resources() -> list[FreeResourceEntry]:
+    return list_free_resources()
+
+
+@app.get("/api/v1/external-tools", response_model=list[ExternalToolInfo])
+def get_external_tools() -> list[ExternalToolInfo]:
+    return discover_external_tools()
+
+
+@app.get("/api/v1/external-tools/sessions", response_model=list[ExternalToolSessionRecord])
+def get_external_tool_sessions(limit: int = 40) -> list[ExternalToolSessionRecord]:
+    return list_external_sessions(connect_db, limit=limit)
+
+
+@app.post("/api/v1/external-tools/dispatch", response_model=ExternalToolSessionRecord, status_code=201)
+async def dispatch_to_external_tool(payload: ExternalToolDispatchRequest) -> ExternalToolSessionRecord:
+    try:
+        record = dispatch_external_tool(
+            payload=payload,
+            project_root=PROJECT_ROOT,
+            connect_db=connect_db,
+            emergency_stop_checker=lambda conn: _read_emergency_stop(conn)[0],
+            audit_recorder=record_audit_event,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await event_hub.broadcast({"type": "external_tool.updated", "session": record.model_dump()})
+    return record
+
+
+@app.post("/api/v1/external-tools/sessions/{session_id}/cancel", response_model=ExternalToolSessionRecord)
+async def cancel_external_tool_session(session_id: str) -> ExternalToolSessionRecord:
+    try:
+        record = cancel_external_session(session_id=session_id, connect_db=connect_db)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await event_hub.broadcast({"type": "external_tool.updated", "session": record.model_dump()})
+    return record
+
+
+class CompleteSessionRequest(BaseModel):
+    note: str = Field(default="Completed.", max_length=500)
+
+
+@app.post("/api/v1/external-tools/sessions/{session_id}/complete", response_model=ExternalToolSessionRecord)
+async def complete_external_tool_session(
+    session_id: str, payload: CompleteSessionRequest
+) -> ExternalToolSessionRecord:
+    try:
+        record = complete_external_session(session_id=session_id, note=payload.note, connect_db=connect_db)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await event_hub.broadcast({"type": "external_tool.updated", "session": record.model_dump()})
+    return record
+
+
+@app.get("/api/v1/studio/resolve-status", response_model=ResolveStatus)
+def studio_resolve_status() -> ResolveStatus:
+    return probe_davinci_resolve()
+
+
+@app.post("/api/v1/studio/open-resolve")
+def studio_open_resolve() -> dict[str, Any]:
+    import platform as _platform
+    import subprocess as _subprocess
+
+    status = probe_davinci_resolve()
+    if not status.installed or _platform.system() != "Darwin":
+        raise HTTPException(status_code=404, detail="DaVinci Resolve is not installed on this Mac.")
+    proc = _subprocess.run(["open", "-a", "DaVinci Resolve"], check=False, shell=False)
+    return {"ok": proc.returncode == 0, "status": status.model_dump()}
+
+
+@app.post("/api/v1/studio/cinematic-edit", response_model=CinematicEditResult, status_code=201)
+def studio_cinematic_edit(payload: CinematicEditRequest) -> CinematicEditResult:
+    _ensure_not_emergency_stopped()
+    try:
+        return render_cinematic_edit(
+            payload=payload,
+            data_dir=DATA_DIR,
+            connect_db=connect_db,
+            audit_recorder=record_audit_event,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/references", response_model=list[ReferenceMediaRecord])
+def get_references(limit: int = 50) -> list[ReferenceMediaRecord]:
+    return list_reference_media(connect_db, limit=limit)
+
+
+@app.post("/api/v1/references/upload", response_model=ReferenceMediaRecord, status_code=201)
+async def upload_reference_media(file: UploadFile = File(...)) -> ReferenceMediaRecord:
+    content = await file.read(MAX_REFERENCE_BYTES + 1)
+    try:
+        return save_reference_media(
+            filename=file.filename or "reference",
+            content=content,
+            data_dir=DATA_DIR,
+            connect_db=connect_db,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/references/{ref_id}/download")
+def download_reference_media(ref_id: str) -> FileResponse:
+    if not re.fullmatch(r"REF-[A-F0-9]{10}", ref_id):
+        raise HTTPException(status_code=400, detail="Invalid reference ID.")
+    with connect_db() as conn:
+        row = conn.execute("SELECT filename, media_type, storage_key FROM reference_media WHERE id = ?", (ref_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Reference not found.")
+    ref_dir = (DATA_DIR / "reference-media").resolve()
+    target = (DATA_DIR / row["storage_key"]).resolve()
+    try:
+        target.relative_to(ref_dir)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid storage path.") from exc
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="Reference file missing from storage.")
+    return FileResponse(target, media_type=row["media_type"], filename=row["filename"])
+
+
+@app.delete("/api/v1/references/{ref_id}", status_code=204)
+def delete_reference_media(ref_id: str) -> Response:
+    if not re.fullmatch(r"REF-[A-F0-9]{10}", ref_id):
+        raise HTTPException(status_code=400, detail="Invalid reference ID.")
+    with connect_db() as conn:
+        row = conn.execute("SELECT storage_key FROM reference_media WHERE id = ?", (ref_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Reference not found.")
+        ref_dir = (DATA_DIR / "reference-media").resolve()
+        target = (DATA_DIR / row["storage_key"]).resolve()
+        try:
+            target.relative_to(ref_dir)
+            target.unlink(missing_ok=True)
+        except ValueError:
+            pass
+        conn.execute("DELETE FROM reference_media WHERE id = ?", (ref_id,))
+    return Response(status_code=204)
+
+
+@app.post("/api/v1/references/analyze-and-deliver", response_model=ReferenceAnalyzeResponse)
+def analyze_references_endpoint(payload: ReferenceAnalyzeRequest) -> ReferenceAnalyzeResponse:
+    _ensure_not_emergency_stopped()
+    try:
+        return analyze_and_deliver_references(
+            payload=payload,
+            data_dir=DATA_DIR,
+            connect_db=connect_db,
+            multimodal_invoke=_invoke_multimodal_gateway,
+            audit_recorder=record_audit_event,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
