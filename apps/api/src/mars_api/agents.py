@@ -246,6 +246,8 @@ def get_worktree_diff(worktree_path: str, *, data_dir: Path) -> dict[str, Any]:
     root = (data_dir / "worktrees").resolve()
     candidate = Path(worktree_path).resolve()
     candidate.relative_to(root)
+    if candidate == root:
+        raise ValueError("Invalid worktree path.")
     status = subprocess.run(
         ["git", "status", "--short"],
         cwd=str(candidate),
@@ -288,6 +290,8 @@ def remove_worktree(
     root = (data_dir / "worktrees").resolve()
     candidate = Path(row["worktree_path"]).resolve()
     candidate.relative_to(root)
+    if candidate == root:
+        raise ValueError("Refusing to remove worktrees root directory.")
     subprocess.run(
         ["git", "worktree", "remove", "--force", str(candidate)],
         cwd=str(project_root),
@@ -425,6 +429,26 @@ async def execute_task_dag(
             paused_reason = f"Stopped at step {step_key}: user rejected approval request."
             had_failure = True
             break
+        if status == "approved" and node["approval_id"]:
+            with connect_db() as connection:
+                ap_row = connection.execute(
+                    "SELECT status, action_hash, expires_at FROM approval_requests WHERE id = ?",
+                    (node["approval_id"],),
+                ).fetchone()
+            invalid_ap = False
+            if ap_row is None or ap_row["status"] != "approved":
+                invalid_ap = True
+            elif ap_row["action_hash"] and node["action_hash"] and ap_row["action_hash"] != node["action_hash"]:
+                invalid_ap = True
+            elif ap_row["expires_at"]:
+                try:
+                    if datetime.fromisoformat(ap_row["expires_at"]) <= datetime.now(UTC):
+                        invalid_ap = True
+                except ValueError:
+                    invalid_ap = True
+            if invalid_ap:
+                paused_reason = f"Paused at step {step_key}: bound approval is expired, missing, or mismatched."
+                break
 
         agent = AGENTS_BY_ROLE.get(node["agent_role"], AGENTS_BY_ROLE["knowledge"])
         run_id = "RUN-" + uuid4().hex[:12].upper()
