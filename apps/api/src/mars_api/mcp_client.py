@@ -15,13 +15,14 @@ from mars_api.tool_broker import ToolBroker, ToolDefinition
 
 _SAFE_COMMAND_RE = re.compile(r"^[A-Za-z0-9._/@:-]+$")
 _SHELL_METACHAR_RE = re.compile(r"[;&|`$<>\\]")
+_BLOCKED_MCP_COMMANDS = {"sh", "bash", "zsh", "dash", "fish", "csh", "ksh", "sudo", "rm", "dd", "mkfs", "nc", "netcat", "osascript"}
 
 
 class McpServerCreate(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     command: str = Field(min_length=1, max_length=200)
     args: list[str] = Field(default_factory=list, max_length=20)
-    default_risk_level: RiskLevel = "R2"
+    default_risk_level: RiskLevel = "R3"
 
 
 class McpServerRecord(BaseModel):
@@ -42,6 +43,9 @@ def _validate_mcp_command(command: str, args: list[str]) -> None:
     cmd = command.strip()
     if not cmd or not _SAFE_COMMAND_RE.match(cmd):
         raise ValueError("MCP command must be a simple executable path or name without shell characters.")
+    exe_name = os.path.basename(cmd).lower()
+    if exe_name in _BLOCKED_MCP_COMMANDS:
+        raise ValueError(f"MCP command '{exe_name}' is blocked by security policy.")
     for arg in args:
         if len(arg) > 300 or _SHELL_METACHAR_RE.search(arg):
             raise ValueError("MCP arguments must not contain shell metacharacters.")
@@ -82,7 +86,7 @@ def _rpc_exchange(
         raise RuntimeError(f"Could not start MCP server: {exc}") from exc
 
     responses: list[dict[str, Any]] = []
-    for line in out.splitlines()[:500]:
+    for line in out[:1_000_000].splitlines()[:500]:
         line = line.strip()
         if not line:
             continue
