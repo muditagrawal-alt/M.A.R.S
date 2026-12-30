@@ -339,6 +339,9 @@ class ToolBroker:
                 elif approval_row["consumed_at"] is not None:
                     reason = "Approval has already been consumed (single-use policy)."
                     status_code = "blocked"
+                elif approval_row["task_id"] and approval_row["task_id"] != request.task_id:
+                    reason = "Approval is bound to a different task ID."
+                    status_code = "blocked"
                 elif approval_row["action_hash"] and approval_row["action_hash"] != action_hash:
                     reason = "Approval action hash does not match these exact arguments (tamper protection)."
                     status_code = "blocked"
