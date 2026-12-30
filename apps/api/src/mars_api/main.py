@@ -71,7 +71,24 @@ from mars_api.models import (
     TokenUsage,
 )
 from mars_api.observability import compute_observability_metrics
-from mars_api.policy import RiskLevel
+from mars_api.policy import RiskLevel, classify_step_risk, compute_action_hash
+from mars_api.skydive import (
+    SkydiveActionProposal,
+    SkydiveExecuteRequest,
+    SkydiveGuideRequest,
+    SkydiveGuideResponse,
+    SkydiveStatus,
+    execute_skydive_action,
+    get_skydive_status,
+    propose_skydive_action,
+    request_skydive_permissions,
+    run_skydive_guide,
+)
+from mars_api.smart_command import (
+    SmartCommandRequest,
+    SmartCommandResponse,
+    route_smart_command,
+)
 from mars_api.research import (
     ResearchFindingRecord,
     ResearchRequest,
@@ -3223,3 +3240,381 @@ def generate_morning_briefing(use_model: bool = True) -> dict[str, Any]:
 def get_metrics() -> dict[str, Any]:
     with connect_db() as connection:
         return compute_observability_metrics(connection)
+
+
+# ---------------------------------------------------------------------------
+# Skydive (live screen vision, HUD guidance, and policy-gated control)
+# ---------------------------------------------------------------------------
+
+
+def _invoke_vision_gateway(
+    *,
+    prompt: str,
+    image_bytes: bytes,
+    mime_type: str = "image/png",
+    requested_max_output_tokens: int = 1024,
+    response_schema: dict[str, Any] | None = None,
+) -> GenerateResponse:
+    _ensure_not_emergency_stopped()
+    request_id = "VIS-" + uuid4().hex[:12].upper()
+    created_at = datetime.now(UTC).isoformat()
+    max_output_tokens = model_gateway.output_token_limit(requested_max_output_tokens)
+    reserved_tokens = 1200 + max_output_tokens
+    with model_generation_lock:
+        usage_today = get_today_model_usage()
+        if int(usage_today["total_tokens"]) + reserved_tokens > model_gateway.daily_token_limit:
+            raise HTTPException(status_code=429, detail="The daily model token allowance is exhausted.")
+        try:
+            result = model_gateway.generate_vision(
+                prompt,
+                image_bytes,
+                mime_type,
+                max_output_tokens,
+                response_schema,
+            )
+        except ModelNotConfiguredError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except ModelProviderError as exc:
+            raise HTTPException(status_code=503 if exc.retryable else 502, detail=str(exc)) from exc
+        usage_estimated = result.usage.total_tokens == 0
+        usage = result.usage
+        if usage_estimated:
+            usage = TokenUsage(input_tokens=1200, output_tokens=max_output_tokens, total_tokens=1200 + max_output_tokens)
+        with connect_db() as connection:
+            connection.execute(
+                """
+                INSERT INTO model_usage
+                    (request_id, provider, model, input_tokens, output_tokens, total_tokens, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (request_id, result.provider, result.model, usage.input_tokens, usage.output_tokens, usage.total_tokens, created_at),
+            )
+    return GenerateResponse(
+        request_id=request_id,
+        provider=result.provider,
+        model=result.model,
+        text=result.text,
+        structured_data=None,
+        usage=usage,
+        usage_estimated=usage_estimated,
+        created_at=created_at,
+    )
+
+
+@app.get("/api/v1/skydive/status", response_model=SkydiveStatus)
+def skydive_status() -> SkydiveStatus:
+    return get_skydive_status(PROJECT_ROOT)
+
+
+@app.post("/api/v1/skydive/request-permissions", response_model=SkydiveStatus)
+def skydive_request_permissions() -> SkydiveStatus:
+    return request_skydive_permissions(PROJECT_ROOT)
+
+
+@app.get("/api/v1/skydive/captures/{capture_id}")
+def get_skydive_capture(capture_id: str) -> FileResponse:
+    if not re.fullmatch(r"SKY-[A-F0-9]{10}", capture_id):
+        raise HTTPException(status_code=400, detail="Invalid capture ID.")
+    captures_dir = (DATA_DIR / "skydive-captures").resolve()
+    target = (captures_dir / f"{capture_id}.png").resolve()
+    try:
+        target.relative_to(captures_dir)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid capture path.") from exc
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="Capture not found.")
+    return FileResponse(target, media_type="image/png", headers={"X-Content-Type-Options": "nosniff"})
+
+
+@app.post("/api/v1/skydive/guide", response_model=SkydiveGuideResponse)
+def skydive_guide(payload: SkydiveGuideRequest) -> SkydiveGuideResponse:
+    _ensure_not_emergency_stopped()
+    try:
+        return run_skydive_guide(
+            question=payload.question,
+            project_root=PROJECT_ROOT,
+            data_dir=DATA_DIR,
+            vision_invoke=_invoke_vision_gateway,
+            connect_db=connect_db,
+            audit_recorder=record_audit_event,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/skydive/propose-action", response_model=SkydiveActionProposal)
+def skydive_propose_action(payload: SkydiveGuideRequest) -> SkydiveActionProposal:
+    _ensure_not_emergency_stopped()
+    try:
+        return propose_skydive_action(
+            objective=payload.question,
+            project_root=PROJECT_ROOT,
+            data_dir=DATA_DIR,
+            vision_invoke=_invoke_vision_gateway,
+            connect_db=connect_db,
+            audit_recorder=record_audit_event,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/skydive/execute-action")
+def skydive_execute_action(payload: SkydiveExecuteRequest) -> dict[str, Any]:
+    try:
+        return execute_skydive_action(
+            payload=payload,
+            project_root=PROJECT_ROOT,
+            connect_db=connect_db,
+            emergency_stop_checker=lambda conn: _read_emergency_stop(conn)[0],
+            audit_recorder=record_audit_event,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# ---------------------------------------------------------------------------
+# Smart Voice Auto-Router ("Mars, ..." -> silence detect -> auto-execute!)
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/v1/smart-command", response_model=SmartCommandResponse)
+async def execute_smart_command(
+    payload: SmartCommandRequest, background_tasks: BackgroundTasks
+) -> SmartCommandResponse:
+    transcript = payload.transcript.strip()
+    if not transcript:
+        raise HTTPException(status_code=422, detail="Prompt must contain text.")
+    _ensure_not_emergency_stopped()
+    broker = get_tool_broker()
+    safe_tools = [t.name for t in broker.list_tools() if t.risk_level in {"R0", "R1", "R2"} and t.enabled]
+    routed = route_smart_command(
+        transcript=transcript,
+        persona=payload.persona,
+        available_tools=safe_tools,
+        model_invoke=_invoke_model_gateway,
+    )
+    data = routed["data"]
+    mode = str(data.get("mode") or "conversation")
+    objective = str(data.get("objective") or transcript).strip()[:1000]
+    direct_reply = str(data.get("direct_reply") or "At your service.").strip()
+    hint = str(data.get("risk_hint") or "R0")
+    if hint not in {"R0", "R1", "R2", "R3", "R4"}:
+        hint = "R0"
+    risk_level: RiskLevel = classify_step_risk(
+        title=objective,
+        description=transcript,
+        action_target=str(data.get("tool_name") or mode),
+        model_risk_hint=hint,  # type: ignore[arg-type]
+    )
+
+    with connect_db() as connection:
+        record_audit_event(
+            connection,
+            event_type="voice.smart_command",
+            actor=payload.source,
+            risk_level=risk_level,
+            decision=mode,
+            summary=f"Smart voice routed '{objective[:80]}' -> {mode} ({risk_level}).",
+        )
+
+    if risk_level == "R4":
+        return SmartCommandResponse(
+            mode="blocked",
+            objective=objective,
+            spoken_reply="I cannot carry that out. High-impact system operations are blocked by safety policy.",
+            detail="Blocked by R4 policy.",
+            risk_level="R4",
+        )
+
+    if mode == "briefing":
+        brief = build_morning_briefing(connect_db=connect_db, model_invoke=_invoke_model_gateway)
+        return SmartCommandResponse(
+            mode="briefing",
+            objective=objective,
+            spoken_reply=brief["spoken_text"],
+            detail="Generated morning briefing.",
+            risk_level="R0",
+            payload=brief,
+        )
+
+    if mode == "skydive_guide":
+        try:
+            guide = run_skydive_guide(
+                question=objective,
+                project_root=PROJECT_ROOT,
+                data_dir=DATA_DIR,
+                vision_invoke=_invoke_vision_gateway,
+                connect_db=connect_db,
+                audit_recorder=record_audit_event,
+            )
+            return SmartCommandResponse(
+                mode="skydive_guide",
+                objective=objective,
+                spoken_reply=guide.spoken_reply,
+                detail=guide.summary,
+                risk_level="R0",
+                payload=guide.model_dump(),
+            )
+        except PermissionError as exc:
+            return SmartCommandResponse(
+                mode="conversation",
+                objective=objective,
+                spoken_reply="Screen Recording permission is required before I can inspect your display. Open Skydive to grant access.",
+                detail=str(exc),
+                risk_level="R0",
+            )
+
+    if mode == "tool_action":
+        tool_name = str(data.get("tool_name") or "").strip()
+        try:
+            tool_args = json.loads(data.get("tool_args_json") or "{}")
+            if not isinstance(tool_args, dict):
+                tool_args = {}
+        except json.JSONDecodeError:
+            tool_args = {}
+        registered = broker.get_tool(tool_name)
+        if registered is not None:
+            effective_risk = registered.definition.risk_level
+            if effective_risk == "R3" or risk_level == "R3":
+                approval_id = "APR-" + uuid4().hex[:12].upper()
+                now = datetime.now(UTC).isoformat()
+                action_hash = compute_action_hash(
+                    task_id=approval_id,
+                    step_key=tool_name,
+                    action_target=str(tool_args),
+                    required_capability=tool_name,
+                    description=objective,
+                )
+                with connect_db() as connection:
+                    connection.execute(
+                        """
+                        INSERT INTO approval_requests
+                            (id, title, detail, source, task_id, status, created_at, updated_at,
+                             risk_level, action_hash, bound_target, expires_at, consumed_at)
+                        VALUES (?, ?, ?, 'Smart Voice', NULL, 'pending', ?, ?, 'R3', ?, ?, ?, NULL)
+                        """,
+                        (
+                            approval_id,
+                            objective[:160],
+                            f"Voice request requires explicit approval before running {tool_name}.\nArgs: {json.dumps(tool_args)[:400]}",
+                            now,
+                            now,
+                            action_hash,
+                            tool_name,
+                            (datetime.now(UTC) + timedelta(hours=24)).isoformat(),
+                        ),
+                    )
+                await event_hub.broadcast({"type": "approval.created", "approval_id": approval_id})
+                return SmartCommandResponse(
+                    mode="approval_needed",
+                    objective=objective,
+                    spoken_reply="That action requires your approval first. I have queued it in the approval inbox.",
+                    detail=f"Approval {approval_id} created for {tool_name}.",
+                    risk_level="R3",
+                    payload={"approval_id": approval_id, "tool_name": tool_name},
+                )
+
+            result = broker.execute(
+                ToolExecuteRequest(tool_name=tool_name, arguments=tool_args, actor=payload.source),
+                connect_db=connect_db,
+                emergency_stop_checker=lambda conn: _read_emergency_stop(conn)[0],
+                audit_recorder=record_audit_event,
+            )
+            await event_hub.broadcast({"type": "tool.executed", "call": result.call.model_dump()})
+            if result.call.status == "succeeded":
+                summary_gen = _invoke_model_gateway(
+                    prompt=(
+                        "Summarize this local tool output in 1–2 calm, crisp British JARVIS sentences for spoken playback (no markdown).\n"
+                        f"User request: {objective}\nTool ({tool_name}) output:\n{json.dumps(result.output, default=str)[:2000]}"
+                    ),
+                    requested_max_output_tokens=160,
+                    purpose="general",
+                )
+                return SmartCommandResponse(
+                    mode="tool_action",
+                    objective=objective,
+                    spoken_reply=summary_gen.text.strip(),
+                    detail=f"Executed {tool_name} ({result.call.duration_ms} ms).",
+                    risk_level=result.call.risk_level,
+                    payload={"call": result.call.model_dump(), "output": result.output},
+                )
+            return SmartCommandResponse(
+                mode="tool_action",
+                objective=objective,
+                spoken_reply=f"I attempted {tool_name}, though it encountered an error.",
+                detail=result.call.error or "Tool failed.",
+                risk_level=result.call.risk_level,
+                payload={"call": result.call.model_dump()},
+            )
+
+    if mode == "research":
+        finding = run_research_report(
+            ResearchRequest(query=objective),
+            connect_db=connect_db,
+            model_invoke=_invoke_model_gateway,
+            audit_recorder=record_audit_event,
+        )
+        first_line = finding.summary_markdown.replace("#", "").strip().splitlines()[0][:240]
+        return SmartCommandResponse(
+            mode="research",
+            objective=objective,
+            spoken_reply=f"Research complete with {len(finding.sources)} sources and {len(finding.verified_citations)} verified citations. {first_line}",
+            detail=f"Saved research report {finding.id}.",
+            risk_level="R0",
+            payload={"finding_id": finding.id, "title": finding.title},
+        )
+
+    if mode == "creative":
+        brief = generate_creative_brief(
+            CreativeBriefRequest(prompt=objective, generate_svg_concept=True),
+            data_dir=DATA_DIR,
+            connect_db=connect_db,
+            model_invoke=_invoke_model_gateway,
+            audit_recorder=record_audit_event,
+        )
+        return SmartCommandResponse(
+            mode="creative",
+            objective=objective,
+            spoken_reply=f"Creative brief ready: {brief.title}. {brief.brief.get('concept_summary', '')[:200]}",
+            detail=f"Saved brief {brief.id}.",
+            risk_level="R1",
+            payload={"brief_id": brief.id, "title": brief.title, "asset_id": brief.asset_id},
+        )
+
+    if mode == "plan_and_run":
+        planned = await create_and_plan_task(
+            TaskPlanRequest(objective=objective),
+            background_tasks,
+        )
+        run_res = await execute_task_dag(
+            task_id=planned.task.id,
+            broker=broker,
+            connect_db=connect_db,
+            emergency_stop_checker=lambda conn: _read_emergency_stop(conn)[0],
+            model_invoke=_invoke_model_gateway,
+            audit_recorder=record_audit_event,
+            broadcast=event_hub.broadcast,
+        )
+        return SmartCommandResponse(
+            mode="plan_and_run",
+            objective=objective,
+            spoken_reply=f"Understood. I planned {len(planned.nodes)} steps for {planned.task.id}. {run_res['detail']}",
+            detail=run_res["detail"],
+            task_id=planned.task.id,
+            risk_level=planned.plan.overall_risk_level,
+            payload=run_res,
+        )
+
+    return SmartCommandResponse(
+        mode="conversation",
+        objective=objective,
+        spoken_reply=direct_reply,
+        detail=f"Answered via {routed['provider']} ({routed['model']}).",
+        risk_level="R0",
+    )
