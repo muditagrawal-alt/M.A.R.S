@@ -186,6 +186,7 @@ def find_skydive_helper(project_root: Path) -> Path | None:
     candidates = [
         project_root / "src-tauri" / "bin" / "mars-skydive-helper",
         Path("/Applications/M.A.R.S.app/Contents/MacOS/mars-skydive-helper"),
+        Path("/Applications/M.A.R.S.app/Contents/Resources/bin/mars-skydive-helper"),
     ]
     for candidate in candidates:
         if candidate.is_file():
