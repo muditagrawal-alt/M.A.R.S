@@ -16,6 +16,7 @@ import {
   Crosshair,
   DotsThree,
   FileText,
+  FilmSlate,
   FolderOpen,
   GearSix,
   Globe,
@@ -106,8 +107,9 @@ import {
 } from './components/OperationsPanels'
 import { JarvisCoreOrb, type CoreOrbState } from './components/JarvisCoreOrb'
 import { SkydivePanel } from './components/SkydivePanel'
+import { StudioAndToolsPanel } from './components/StudioAndToolsPanel'
 
-type PageKey = 'overview' | 'voice' | 'skydive' | 'activity' | 'workspace' | 'integrations' | 'memory' | 'capabilities'
+type PageKey = 'overview' | 'voice' | 'skydive' | 'studio' | 'activity' | 'workspace' | 'integrations' | 'memory' | 'capabilities'
 type TaskStatus = 'Running' | 'Queued' | 'Complete' | 'Cancelled'
 type Task = UiTask & { progress?: number }
 
@@ -119,6 +121,7 @@ const navItems = [
   { id: 'overview' as const, label: 'HUD Core', icon: SquaresFour },
   { id: 'voice' as const, label: 'Voice', icon: Waveform },
   { id: 'skydive' as const, label: 'Skydive', icon: Crosshair },
+  { id: 'studio' as const, label: 'Studio & Tools', icon: FilmSlate },
   { id: 'activity' as const, label: 'Activity', icon: Pulse },
   { id: 'workspace' as const, label: 'Workspace', icon: FolderOpen },
   { id: 'integrations' as const, label: 'Integrations', icon: GearSix },
@@ -1142,6 +1145,14 @@ function App() {
               onSpeak={(text) => void speakResponse(text)}
               onToast={notify}
               onEmergencyStop={() => void toggleEmergencyStop(true, 'Halted from Skydive HUD.')}
+            />
+          )}
+          {page === 'studio' && (
+            <StudioAndToolsPanel
+              apiState={apiState}
+              emergencyStopped={Boolean(systemStatus?.emergency_stop)}
+              onToast={notify}
+              onSpeak={(text) => void speakResponse(text)}
             />
           )}
           {page === 'voice' && <VoiceScreen
