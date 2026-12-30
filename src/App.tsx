@@ -104,6 +104,7 @@ import {
 import { JarvisCoreOrb, type CoreOrbState } from './components/JarvisCoreOrb'
 import { SkydivePanel } from './components/SkydivePanel'
 import { StudioAndToolsPanel } from './components/StudioAndToolsPanel'
+import { SelfEvolutionPanel } from './components/SelfEvolutionPanel'
 
 type PageKey = 'overview' | 'voice' | 'skydive' | 'studio' | 'activity' | 'workspace' | 'integrations' | 'memory' | 'capabilities'
 type TaskStatus = 'Running' | 'Queued' | 'Complete' | 'Cancelled'
@@ -2243,6 +2244,8 @@ function CapabilitiesScreen({ onToast, catalog, apiState, isRefreshing, onRefres
         </div>
         <button type="button" className="archive-project-button" onClick={onOpenIntegrations}>Integrations</button>
       </div>
+
+      <SelfEvolutionPanel apiState={apiState} onToast={onToast} />
 
       <section className="gap-checker content-section">
         <div className="section-heading">
