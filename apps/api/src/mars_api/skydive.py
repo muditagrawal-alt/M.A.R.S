@@ -17,12 +17,19 @@ from mars_api.policy import RiskLevel, classify_step_risk, wrap_untrusted_data
 
 
 _SKYDIVE_R3_RE = re.compile(
-    r"\b(delete|remove|trash|erase|uninstall|password|passkey|credential|secret|payment|pay|checkout|transfer|send|email|message|publish|deploy|empty\s+trash)\b",
+    r"\b(delete|remove|trash|erase|uninstall|password|passkey|credential|secret|payment|pay|checkout|transfer|send|email|message|publish|deploy|empty\s+trash|bank|wire|reset|overwrite)\b",
+    re.IGNORECASE,
+)
+_SKYDIVE_R4_RE = re.compile(
+    r"(sudo\s+|rm\s+-rf|diskutil\s+erase|mkfs\b|dd\s+if=|dump-keychain|disable\s+(?:firewall|sip|gatekeeper|filevault)|(?:curl|wget)[^\n|]*\|\s*(?:sh|bash|zsh))",
     re.IGNORECASE,
 )
 
 
 def _classify_skydive_risk(title: str, description: str, target: str, hint: RiskLevel) -> RiskLevel:
+    combined = f"{title} {description} {target}"
+    if _SKYDIVE_R4_RE.search(combined):
+        return "R4"
     risk = classify_step_risk(
         title=title,
         description=description,
@@ -30,7 +37,7 @@ def _classify_skydive_risk(title: str, description: str, target: str, hint: Risk
         required_capability="skydive",
         model_risk_hint=hint,
     )
-    if risk in {"R0", "R1", "R2"} and _SKYDIVE_R3_RE.search(f"{title} {description} {target}"):
+    if risk in {"R0", "R1", "R2"} and _SKYDIVE_R3_RE.search(combined):
         return "R3"
     return risk
 
@@ -101,6 +108,7 @@ class SkydiveGuideRequest(BaseModel):
 
 class SkydiveExecuteRequest(BaseModel):
     action: Literal["click", "double_click", "type_text", "hotkey", "scroll", "open_app"]
+    proposal_id: str | None = Field(default=None, max_length=40)
     x_pct: float = Field(default=50, ge=0, le=100)
     y_pct: float = Field(default=50, ge=0, le=100)
     text: str = Field(default="", max_length=2000)
@@ -399,7 +407,47 @@ def propose_skydive_action(
         hint,  # type: ignore[arg-type]
     )
     proposal_id = "ACT-" + uuid4().hex[:10].upper()
+    created_now = datetime.now(UTC)
+    from datetime import timedelta
+
+    expires_iso = (created_now + timedelta(minutes=10)).isoformat()
     with connect_db() as connection:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS skydive_proposals (
+                id TEXT PRIMARY KEY,
+                action TEXT NOT NULL,
+                x_pct REAL NOT NULL,
+                y_pct REAL NOT NULL,
+                text TEXT NOT NULL,
+                key TEXT NOT NULL,
+                modifiers TEXT NOT NULL,
+                app_name TEXT NOT NULL,
+                risk_level TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                consumed_at TEXT
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO skydive_proposals
+                (id, action, x_pct, y_pct, text, key, modifiers, app_name, risk_level, expires_at, consumed_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+            """,
+            (
+                proposal_id,
+                action,
+                max(0.0, min(100.0, float(parsed.get("x_pct") or 50))),
+                max(0.0, min(100.0, float(parsed.get("y_pct") or 50))),
+                str(parsed.get("text") or ""),
+                str(parsed.get("key") or ""),
+                str(parsed.get("modifiers") or ""),
+                str(parsed.get("app_name") or ""),
+                risk_level,
+                expires_iso,
+            ),
+        )
         audit_recorder(
             connection,
             event_type="skydive.action_proposed",
@@ -455,6 +503,36 @@ def execute_skydive_action(
         raise PermissionError("Blocked by policy: R4 computer-use actions are prohibited.")
     if effective_risk == "R3" and not payload.confirmed:
         raise PermissionError("R3 consequential computer action requires explicit user confirmation.")
+    if effective_risk in {"R2", "R3"}:
+        if not payload.proposal_id:
+            raise PermissionError("HITL guardrail: R2/R3 Skydive execution requires a valid single-use proposal_id.")
+        with connect_db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS skydive_proposals (
+                    id TEXT PRIMARY KEY, action TEXT NOT NULL, x_pct REAL NOT NULL, y_pct REAL NOT NULL,
+                    text TEXT NOT NULL, key TEXT NOT NULL, modifiers TEXT NOT NULL, app_name TEXT NOT NULL,
+                    risk_level TEXT NOT NULL, expires_at TEXT NOT NULL, consumed_at TEXT
+                )
+                """
+            )
+            prow = connection.execute("SELECT * FROM skydive_proposals WHERE id = ?", (payload.proposal_id,)).fetchone()
+            if prow is None:
+                raise PermissionError("Skydive proposal_id was not found.")
+            if prow["consumed_at"] is not None:
+                raise PermissionError("Skydive proposal has already been executed (single-use guardrail).")
+            try:
+                if datetime.fromisoformat(prow["expires_at"]) <= datetime.now(UTC):
+                    raise PermissionError("Skydive proposal has expired; scan the screen again.")
+            except ValueError as exc:
+                raise PermissionError("Skydive proposal expiry is invalid.") from exc
+            if prow["action"] != payload.action:
+                raise PermissionError("Executed action does not match the proposed action.")
+            connection.execute(
+                "UPDATE skydive_proposals SET consumed_at = ? WHERE id = ?",
+                (datetime.now(UTC).isoformat(), payload.proposal_id),
+            )
 
     status = get_skydive_status(project_root)
     px = round((payload.x_pct / 100.0) * status.screen_width, 1)
