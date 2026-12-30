@@ -1011,6 +1011,220 @@ export function sendMarsSmartCommand(
   })
 }
 
+export type ApiFreeResource = {
+  id: string
+  name: string
+  category: 'ai_models' | 'coding_agents' | 'video_audio' | 'design_web' | 'research_data' | 'automation_knowledge'
+  cost: string
+  official_url: string
+  what_it_unlocks: string
+  integration_method: string
+  installed_or_connected: boolean
+  detected_note: string
+  setup_steps: string
+  privacy_note: string
+}
+
+export type ApiExternalTool = {
+  id: string
+  name: string
+  category: string
+  available: boolean
+  running_now: boolean
+  running_pids: number[]
+  mode: 'cli_headless' | 'app_handoff' | 'url_handoff'
+  binary_or_app: string | null
+  official_url: string | null
+  capabilities: string[]
+  how_mars_communicates: string
+  risk_level: RiskLevel
+}
+
+export type ApiExternalToolSession = {
+  id: string
+  tool_id: string
+  mode: 'cli_headless' | 'app_handoff' | 'url_handoff'
+  prompt: string
+  cwd: string | null
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'awaiting_user' | 'cancelled'
+  pid: number | null
+  stdout_tail: string
+  stderr_tail: string
+  exit_code: number | null
+  clipboard_copied: boolean
+  summary: string
+  created_at: string
+  updated_at: string
+  finished_at: string | null
+}
+
+export type ApiResolveStatus = {
+  installed: boolean
+  version: string | null
+  running: boolean
+  fusionscript_present: boolean
+  external_scripting_available: boolean
+  lut_count: number
+  sample_film_luts: string[]
+  workflow_note: string
+}
+
+export type ApiCinematicEditResult = {
+  id: string
+  title: string
+  mp4_asset_id: string
+  mp4_filename: string
+  fcpxml_asset_id: string | null
+  fcpxml_filename: string | null
+  edl_asset_id: string | null
+  edl_filename: string | null
+  srt_asset_id: string | null
+  duration_seconds: number
+  grade_applied: string
+  lut_used: string | null
+  aspect_ratio: string
+  clip_count: number
+  resolve_opened: boolean
+  resolve_script_note: string
+}
+
+export type ApiReferenceMedia = {
+  id: string
+  filename: string
+  kind: 'video' | 'image' | 'audio' | 'document'
+  media_type: string
+  size_bytes: number
+  duration_seconds: number | null
+  width: number | null
+  height: number | null
+  storage_key: string
+  created_at: string
+}
+
+export type ApiReferenceAnalyzeResponse = {
+  summary: string
+  visual_observations: string[]
+  pacing_and_style: string
+  delivered_output: string
+  provider: string
+  model: string
+  frames_inspected: number
+  rendered_edit: ApiCinematicEditResult | null
+}
+
+export function getMarsFreeResources() {
+  return apiFetch<ApiFreeResource[]>('/api/v1/resources/free')
+}
+
+export function getMarsExternalTools() {
+  return apiFetch<ApiExternalTool[]>('/api/v1/external-tools')
+}
+
+export function getMarsExternalToolSessions(limit = 30) {
+  return apiFetch<ApiExternalToolSession[]>(`/api/v1/external-tools/sessions?limit=${limit}`)
+}
+
+export function dispatchMarsExternalTool(payload: {
+  tool_id: string
+  prompt: string
+  cwd?: string | null
+  timeout_seconds?: number
+  target_url?: string | null
+  open_app?: boolean
+}) {
+  return apiFetch<ApiExternalToolSession>('/api/v1/external-tools/dispatch', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function cancelMarsExternalToolSession(sessionId: string) {
+  return apiFetch<ApiExternalToolSession>(`/api/v1/external-tools/sessions/${encodeURIComponent(sessionId)}/cancel`, {
+    method: 'POST',
+  })
+}
+
+export function completeMarsExternalToolSession(sessionId: string, note: string) {
+  return apiFetch<ApiExternalToolSession>(`/api/v1/external-tools/sessions/${encodeURIComponent(sessionId)}/complete`, {
+    method: 'POST',
+    body: JSON.stringify({ note }),
+  })
+}
+
+export function getMarsResolveStatus() {
+  return apiFetch<ApiResolveStatus>('/api/v1/studio/resolve-status')
+}
+
+export function openMarsResolve() {
+  return apiFetch<{ ok: boolean; status: ApiResolveStatus }>('/api/v1/studio/open-resolve', { method: 'POST' })
+}
+
+export function renderMarsCinematicEdit(payload: {
+  title: string
+  clips: Array<{
+    source_path: string
+    start_seconds?: number
+    duration_seconds?: number
+    speed?: number
+    ken_burns?: 'zoom_in' | 'zoom_out' | 'pan_right' | 'static'
+    label?: string
+  }>
+  grade: 'teal_orange' | 'warm_film' | 'noir' | 'moody_cold' | 'vibrant_commercial' | 'clean_natural'
+  use_resolve_lut?: boolean
+  transition: 'fade' | 'fadeblack' | 'wipeleft' | 'smoothleft' | 'circleopen' | 'cut'
+  transition_duration?: number
+  aspect_ratio: '16:9' | '2.39:1' | '9:16' | '1:1'
+  fps?: number
+  film_grain?: boolean
+  vignette?: boolean
+  audio_path?: string | null
+  export_resolve_timeline?: boolean
+  auto_captions?: boolean
+  open_in_resolve?: boolean
+}) {
+  return apiFetch<ApiCinematicEditResult>('/api/v1/studio/cinematic-edit', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function getMarsReferences() {
+  return apiFetch<ApiReferenceMedia[]>('/api/v1/references')
+}
+
+export async function uploadMarsReference(file: File): Promise<ApiReferenceMedia> {
+  const form = new FormData()
+  form.append('file', file)
+  const response = await fetch(`${apiBaseUrl}/api/v1/references/upload`, {
+    method: 'POST',
+    body: form,
+  })
+  if (!response.ok) {
+    const detail = await response.text().catch(() => 'Upload failed.')
+    throw new Error(detail)
+  }
+  return response.json() as Promise<ApiReferenceMedia>
+}
+
+export function deleteMarsReference(refId: string) {
+  return apiFetch<void>(`/api/v1/references/${encodeURIComponent(refId)}`, { method: 'DELETE' })
+}
+
+export function analyzeMarsReferences(payload: {
+  reference_ids: string[]
+  instruction: string
+  mode: 'analyze' | 'match_video_edit' | 'creative_direction' | 'task_plan'
+  transcribe_audio?: boolean
+  frames_per_video?: number
+  render_title?: string
+  open_in_resolve?: boolean
+}) {
+  return apiFetch<ApiReferenceAnalyzeResponse>('/api/v1/references/analyze-and-deliver', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
 export function createMarsTask(objective: string, projectId?: string | null) {
   return apiFetch<ApiTask>('/api/v1/tasks', {
     method: 'POST',
