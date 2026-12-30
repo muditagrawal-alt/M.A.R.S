@@ -211,6 +211,22 @@ class GeminiProvider:
         max_output_tokens: int,
         response_schema: dict[str, Any] | None = None,
     ) -> ProviderResult:
+        return self.generate_multimodal(
+            prompt=prompt,
+            media_parts=[(image_bytes, mime_type)],
+            model=model,
+            max_output_tokens=max_output_tokens,
+            response_schema=response_schema,
+        )
+
+    def generate_multimodal(
+        self,
+        prompt: str,
+        media_parts: list[tuple[bytes, str]],
+        model: str,
+        max_output_tokens: int,
+        response_schema: dict[str, Any] | None = None,
+    ) -> ProviderResult:
         import base64
 
         try:
@@ -220,17 +236,17 @@ class GeminiProvider:
                 self._client = genai.Client(
                     api_key=self.api_key,
                     http_options=genai.types.HttpOptions(
-                        timeout=30_000,
+                        timeout=60_000,
                         retry_options=genai.types.HttpRetryOptions(attempts=2),
                     ),
                 )
-            b64_data = base64.b64encode(image_bytes).decode("ascii")
+            content_items: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+            for raw_bytes, mime_type in media_parts[:16]:
+                b64_data = base64.b64encode(raw_bytes).decode("ascii")
+                content_items.append({"type": "image", "data": b64_data, "mime_type": mime_type})
             request: dict[str, Any] = {
                 "model": model,
-                "input": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image", "data": b64_data, "mime_type": mime_type},
-                ],
+                "input": content_items,
                 "generation_config": {"max_output_tokens": max_output_tokens},
                 "store": False,
             }
@@ -243,7 +259,7 @@ class GeminiProvider:
             interaction = self._client.interactions.create(**request)
             text = interaction.output_text
             if not isinstance(text, str) or not text.strip():
-                raise ModelProviderError("Gemini vision returned no text output.")
+                raise ModelProviderError("Gemini multimodal returned no text output.")
             provider_usage = getattr(interaction, "usage", None)
             usage = TokenUsage(
                 input_tokens=int(getattr(provider_usage, "total_input_tokens", 0) or 0),
@@ -255,7 +271,7 @@ class GeminiProvider:
             raise
         except Exception as exc:
             raise ModelProviderError(
-                "Gemini vision request failed.",
+                "Gemini multimodal request failed.",
                 status_code=self._status_code(exc),
                 retryable=self._is_retryable(exc),
             ) from exc
@@ -529,18 +545,32 @@ class ModelGateway:
         requested_max_output_tokens: int | None = None,
         response_schema: dict[str, Any] | None = None,
     ) -> ProviderResult:
-        """Analyze a screen image using Gemini multimodal vision."""
+        """Analyze a single image using Gemini multimodal vision."""
+        return self.generate_multimodal(
+            prompt=prompt,
+            media_parts=[(image_bytes, mime_type)],
+            requested_max_output_tokens=requested_max_output_tokens,
+            response_schema=response_schema,
+        )
+
+    def generate_multimodal(
+        self,
+        prompt: str,
+        media_parts: list[tuple[bytes, str]],
+        requested_max_output_tokens: int | None = None,
+        response_schema: dict[str, Any] | None = None,
+    ) -> ProviderResult:
+        """Analyze multiple images/keyframes with Gemini multimodal vision."""
         provider = self.gemini_provider
-        if provider is None or not hasattr(provider, "generate_vision"):
-            raise ModelNotConfiguredError("Gemini vision is not configured. Set GEMINI_API_KEY in .env.")
+        if provider is None or not hasattr(provider, "generate_multimodal"):
+            raise ModelNotConfiguredError("Gemini multimodal vision is not configured. Set GEMINI_API_KEY in .env.")
         max_output_tokens = self.output_token_limit(requested_max_output_tokens)
-        result = provider.generate_vision(
-            prompt,
-            image_bytes,
-            mime_type,
-            self.gemini_model,
-            max_output_tokens,
-            response_schema,
+        result = provider.generate_multimodal(
+            prompt=prompt,
+            media_parts=media_parts,
+            model=self.gemini_model,
+            max_output_tokens=max_output_tokens,
+            response_schema=response_schema,
         )
         return ProviderResult(result.text, result.usage, "gemini", self.gemini_model)
 
@@ -601,26 +631,3 @@ class ModelGateway:
             raise
         except Exception as exc:
             raise ModelProviderError("Model provider request failed.") from exc
-
-    def generate_vision(
-        self,
-        prompt: str,
-        image_bytes: bytes,
-        mime_type: str = "image/png",
-        requested_max_output_tokens: int | None = None,
-        response_schema: dict[str, Any] | None = None,
-    ) -> ProviderResult:
-        """Analyze a screen image using Gemini multimodal vision."""
-        provider = self.gemini_provider
-        if provider is None or not hasattr(provider, "generate_vision"):
-            raise ModelNotConfiguredError("Gemini vision is not configured. Set GEMINI_API_KEY in .env.")
-        max_output_tokens = self.output_token_limit(requested_max_output_tokens)
-        result = provider.generate_vision(
-            prompt,
-            image_bytes,
-            mime_type,
-            self.gemini_model,
-            max_output_tokens,
-            response_schema,
-        )
-        return ProviderResult(result.text, result.usage, "gemini", self.gemini_model)
