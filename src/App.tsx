@@ -375,6 +375,10 @@ function App() {
         setExternalSkydiveGuide(result.payload as unknown as ApiSkydiveGuideResponse)
         setPage('skydive')
       }
+      if (result.mode === 'approval_needed') {
+        void getMarsApprovalRequests().then(setApprovalRequests).catch(() => undefined)
+        setPage('activity')
+      }
       if (result.task_id) {
         void getMarsTasks().then((rows) => setTasks(rows.map(toUiTask))).catch(() => undefined)
       }
