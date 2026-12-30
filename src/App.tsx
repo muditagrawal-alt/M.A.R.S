@@ -3,16 +3,13 @@ import {
   Pulse,
   ArrowRight,
   ArrowUpRight,
-  Bell,
   Brain,
   CalendarBlank,
-  CaretDown,
   Check,
   CheckCircle,
   ChatCircleText,
   Clock,
   Code,
-  Cpu,
   Crosshair,
   DotsThree,
   FileText,
@@ -27,7 +24,6 @@ import {
   Plus,
   ShieldCheck,
   ShieldWarning,
-  Sparkle,
   SpeakerHigh,
   SquaresFour,
   Stop,
@@ -118,16 +114,29 @@ type ConversationEntry = { id: string; text: string; source: 'voice' | 'text'; c
 type VoiceTranscriptPayload = { transcript: string; is_final: boolean }
 
 const navItems = [
-  { id: 'overview' as const, label: 'HUD Core', icon: SquaresFour },
+  { id: 'overview' as const, label: 'Core', icon: SquaresFour },
   { id: 'voice' as const, label: 'Voice', icon: Waveform },
   { id: 'skydive' as const, label: 'Skydive', icon: Crosshair },
-  { id: 'studio' as const, label: 'Studio & Tools', icon: FilmSlate },
+  { id: 'studio' as const, label: 'Studio', icon: FilmSlate },
   { id: 'activity' as const, label: 'Activity', icon: Pulse },
   { id: 'workspace' as const, label: 'Workspace', icon: FolderOpen },
-  { id: 'integrations' as const, label: 'Integrations', icon: GearSix },
+  { id: 'integrations' as const, label: 'Links', icon: GearSix },
   { id: 'memory' as const, label: 'Memory', icon: Brain },
-  { id: 'capabilities' as const, label: 'Capabilities', icon: Lightning },
+  { id: 'capabilities' as const, label: 'Systems', icon: Lightning },
 ]
+
+function HudClock() {
+  const [timeText, setTimeText] = useState(() =>
+    new Date().toLocaleTimeString('en-GB', { hour12: false }),
+  )
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setTimeText(new Date().toLocaleTimeString('en-GB', { hour12: false }))
+    }, 1000)
+    return () => window.clearInterval(id)
+  }, [])
+  return <time className="hud-clock" aria-label="Local time">{timeText}</time>
+}
 
 const integrationNames = ['Google Calendar', 'Gmail', 'Slack', 'GitHub', 'Framer', 'Discord']
 
@@ -1002,92 +1011,73 @@ function App() {
     }
   }
 
-  const pageTitle = navItems.find((item) => item.id === page)?.label ?? 'Overview'
   const filteredNav = navItems.filter((item) => item.label.toLowerCase().includes(searchTerm.toLowerCase()))
 
   return (
-    <div className="app-shell">
-      <aside className="sidebar">
-        <div className="brand-lockup">
-          <div className="brand-mark" aria-hidden="true"><span /><span /><i /></div>
-          <div className="brand-copy">
-            <strong>M.A.R.S</strong>
-            <span>PERSONAL INTELLIGENCE</span>
-          </div>
-        </div>
+    <div className="app-shell stark-deck">
+      <div className="hud-ambient-grid" aria-hidden="true" />
+      <header className="stark-top-rail">
+        <button type="button" className="stark-brand" onClick={() => setPage('overview')} aria-label="M.A.R.S Core">
+          <svg viewBox="0 0 32 32" width="24" height="24" aria-hidden="true">
+            <polygon points="16,2 28,9 28,23 16,30 4,23 4,9" fill="none" stroke="currentColor" strokeWidth="1.5" />
+            <circle cx="16" cy="16" r="5" fill="var(--gold-hot)" />
+          </svg>
+          <strong>M.A.R.S</strong>
+        </button>
 
-        <div className="sidebar-section-label">CONTROL ROOM</div>
-        <nav className="main-nav" aria-label="Main navigation">
+        <nav className="stark-nav" aria-label="Primary sections">
           {navItems.map((item) => {
-            const Icon = item.icon
+            const active = page === item.id
             return (
               <button
-                className={'nav-item' + (page === item.id ? ' active' : '')}
+                type="button"
+                className={'stark-tab' + (active ? ' active' : '')}
                 key={item.id}
                 onClick={() => setPage(item.id)}
-                aria-current={page === item.id ? 'page' : undefined}
+                aria-current={active ? 'page' : undefined}
               >
-                <Icon size={18} weight={page === item.id ? 'fill' : 'regular'} />
                 <span>{item.label}</span>
-                {item.id === 'activity' && tasks.some((task) => task.status === 'Running') && <span className="nav-count">1</span>}
+                {item.id === 'activity' && approvalRequests.some((r) => r.status === 'pending') && (
+                  <em className="tab-alert-dot" aria-label="Pending approvals" />
+                )}
               </button>
             )
           })}
         </nav>
 
-        <div className="sidebar-spacer" />
-        <div className="host-card">
-          <div className="host-icon"><Cpu size={17} weight="regular" /></div>
-          <div className="host-copy">
-            <strong>MacBook Air M4</strong>
-            <span><i className="online-dot" /> {apiState === 'connected' ? 'Local API connected' : 'Local preview'}</span>
-          </div>
-          <DotsThree size={20} weight="bold" className="host-more" />
-        </div>
-        <div className="sidebar-controls-row">
-          <div className="sidebar-footnote">M.A.R.S · HUD 2.0</div>
-          <button type="button" className="fx-toggle" onClick={() => setMotionPaused((p) => !p)}>
-            {motionPaused ? 'Play FX' : 'Pause FX'}
+        <div className="stark-rail-right">
+          <button
+            type="button"
+            className={'wake-switch' + (wakeCapturing ? ' capturing' : wakeArmed ? ' armed' : '')}
+            onClick={() => void toggleWakeListener()}
+            aria-pressed={wakeArmed}
+          >
+            <span className="wake-dot" />
+            <span>{wakeCapturing ? 'Listening' : wakeArmed ? 'Wake on' : 'Wake off'}</span>
           </button>
+          <span className={'link-state' + (apiState === 'connected' ? ' online' : '')}>
+            <i className="status-dot" />
+            {apiState === 'connected' ? 'Online' : apiState === 'checking' ? 'Linking' : 'Offline'}
+          </span>
+          <button type="button" className="rail-util" onClick={() => setMotionPaused((p) => !p)} title="Toggle ambient HUD motion">
+            {motionPaused ? 'FX Off' : 'FX On'}
+          </button>
+          <button type="button" className="rail-util" aria-label="Search pages" onClick={() => setSearchOpen(true)}>
+            <MagnifyingGlass size={15} />
+            <kbd>⌘K</kbd>
+          </button>
+          <HudClock />
         </div>
-      </aside>
+      </header>
 
       <main className="main-area">
-        <header className="topbar">
-          <div className="breadcrumb"><span>STARK HUD</span><span className="crumb-slash">/</span><strong>{pageTitle}</strong></div>
-          <div className="topbar-actions">
-            <button
-              type="button"
-              className={'wake-toggle-btn' + (wakeCapturing ? ' capturing' : wakeArmed ? ' armed' : '')}
-              onClick={() => void toggleWakeListener()}
-              aria-pressed={wakeArmed}
-            >
-              <span className="wake-dot" />
-              {wakeCapturing ? 'LISTENING…' : wakeArmed ? 'WAKE: "MARS" ARMED' : 'ARM WAKE "MARS"'}
-            </button>
-            <span className={'preview-status' + (apiState === 'connected' ? ' connected' : '')}><i className="status-dot" /> {apiState === 'connected' ? 'API ONLINE' : apiState === 'checking' ? 'LINKING' : 'OFFLINE'}</span>
-            <button className="icon-button search-trigger" aria-label="Search pages" onClick={() => setSearchOpen(true)}>
-              <MagnifyingGlass size={18} />
-              <span>Search</span>
-              <kbd>⌘ K</kbd>
-            </button>
-            <button className="icon-button notification-button" aria-label="Open activity" onClick={() => setPage('activity')}>
-              <Bell size={18} />
-            </button>
-            <button className="profile-button" onClick={() => notify('Personal profile settings will be available with the Memory service.')} aria-label="Profile settings">
-              <span className="profile-monogram">M</span>
-              <CaretDown size={13} />
-            </button>
-          </div>
-        </header>
-
-        <div className="page-scroll">
+        <div className={'page-scroll' + (page === 'overview' ? ' is-core' : '')}>
           {(wakeCapturing || isSmartRouting || smartReply) && (
             <div className="smart-voice-banner" role="status" aria-live="polite">
-              <Waveform size={20} />
+              <Waveform size={18} />
               <div>
-                <strong>{isSmartRouting ? 'M.A.R.S executing smart command…' : wakeCapturing ? 'Capturing prompt — pauses auto-execute' : 'Last smart response'}</strong>
-                <p>{wakeCapturing || isSmartRouting ? (smartTranscript || 'Listening for your request…') : smartReply}</p>
+                <strong>{isSmartRouting ? 'Executing smart command…' : wakeCapturing ? 'Capturing prompt — pause to execute' : 'Last response'}</strong>
+                <p>{wakeCapturing || isSmartRouting ? (smartTranscript || 'Listening…') : smartReply}</p>
               </div>
               {smartReply && !wakeCapturing && !isSmartRouting && (
                 <button type="button" className="archive-project-button" onClick={() => setSmartReply('')}>Dismiss</button>
@@ -1098,10 +1088,10 @@ function App() {
             <div className="emergency-banner" role="alert">
               <ShieldWarning size={18} />
               <div>
-                <strong>Emergency stop active</strong>
-                <span>{systemStatus.reason || 'Planning and model requests are paused.'}</span>
+                <strong>Emergency lockout active</strong>
+                <span>{systemStatus.reason || 'Planning, model calls, and executions are halted.'}</span>
               </div>
-              <button type="button" onClick={() => void toggleEmergencyStop(false)}>Resume M.A.R.S</button>
+              <button type="button" onClick={() => void toggleEmergencyStop(false)}>Resume</button>
             </div>
           )}
           {page === 'overview' && (
@@ -1122,6 +1112,7 @@ function App() {
               systemStatus={systemStatus}
               capabilityCatalog={capabilityCatalog}
               metrics={metrics}
+              wakeArmed={wakeArmed}
               orbState={
                 systemStatus?.emergency_stop
                   ? 'stopped'
@@ -1319,6 +1310,7 @@ function OverviewScreen({
   systemStatus,
   capabilityCatalog,
   metrics,
+  wakeArmed,
   orbState,
   motionPaused,
   onSpeakText,
@@ -1341,6 +1333,7 @@ function OverviewScreen({
   systemStatus: ApiSystemControlState | null
   capabilityCatalog: ApiCapabilityCatalog | null
   metrics: ApiMetrics | null
+  wakeArmed: boolean
   orbState: CoreOrbState
   motionPaused: boolean
   onSpeakText: (text: string) => void
@@ -1355,60 +1348,132 @@ function OverviewScreen({
   const canPlan = apiState === 'connected' && Boolean(modelStatus?.configured) && !systemStatus?.emergency_stop
   const effectiveMode = composerMode === 'plan' && canPlan ? 'plan' : 'save'
 
-  const runningTask = tasks.find((task) => task.status === 'Running')
   const plannedCount = tasks.filter((task) => task.plan_status === 'planned' && task.status !== 'Cancelled').length
-  const dateLabel = new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'long', day: 'numeric' }).format(new Date())
+  const queuedCount = tasks.filter((task) => task.status === 'Queued').length
   const installedCount = capabilityCatalog?.summary.installed ?? 0
 
   return (
-    <div className="screen overview-screen">
-      <PageHeading eyebrow={dateLabel.toUpperCase()} title="Your day, in focus." description="A clear view of what M.A.R.S is planning, what is discovered on your Mac, and what needs your approval." action={{ label: 'View activity', onClick: () => onNavigate('activity') }} />
+    <div className="stark-core-viewport">
+      {/* Hairline radial stage with floating vector callouts */}
+      <div className="stark-stage">
+        <div className="callout-col callout-left">
+          <button type="button" className="hud-callout" onClick={() => onNavigate('capabilities')}>
+            <span className="callout-head">Host system</span>
+            <strong>{installedCount > 0 ? `${installedCount} tools detected` : apiState === 'connected' ? 'Scanning…' : 'Offline'}</strong>
+            <span className="callout-sub">MacBook Air M4 · arm64</span>
+            <i className="leader-line leader-tl" aria-hidden="true" />
+          </button>
 
-      <section className="command-panel" aria-labelledby="command-title">
-        <div className="command-content">
-          <div className="command-kicker"><span className="command-live-dot" /> {systemStatus?.emergency_stop ? 'PAUSED · EMERGENCY STOP' : 'READY WHEN YOU ARE'}</div>
-          <h2 id="command-title">What should we work on?</h2>
-          <p>Let the Supervisor interpret your objective into a policy-checked plan, or save it directly to the queue.</p>
-          <div className="composer-mode-row" role="group" aria-label="Request mode">
+          <button type="button" className={'hud-callout' + (pendingApprovalCount > 0 ? ' alert' : '')} onClick={() => onNavigate('activity')}>
+            <span className="callout-head">Approval gate</span>
+            <strong>{String(pendingApprovalCount).padStart(2, '0')} awaiting review</strong>
+            <span className="callout-sub">R0–R4 policy · HITL locked</span>
+            <i className="leader-line leader-ml" aria-hidden="true" />
+          </button>
+
+          <button type="button" className="hud-callout" onClick={() => onNavigate('activity')}>
+            <span className="callout-head">Task matrix</span>
+            <strong>{String(plannedCount).padStart(2, '0')} planned · {String(queuedCount).padStart(2, '0')} queued</strong>
+            <span className="callout-sub">{projects.length} workspace project{projects.length === 1 ? '' : 's'}</span>
+            <i className="leader-line leader-bl" aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="stark-sphere-wrap">
+          <JarvisCoreOrb
+            state={orbState}
+            size={360}
+            paused={motionPaused}
+            onClick={toggleListening}
+            ariaLabel={isListening ? 'Stop voice capture' : 'Activate M.A.R.S voice input'}
+          />
+          <div className="stark-coord-strip" aria-hidden="true">
+            <span>AZ 042.8°</span>
+            <span>CORE NOMINAL</span>
+            <span>POLICY HITL</span>
+          </div>
+        </div>
+
+        <div className="callout-col callout-right">
+          <button type="button" className="hud-callout align-right" onClick={() => onNavigate('integrations')}>
+            <i className="leader-line leader-tr" aria-hidden="true" />
+            <span className="callout-head">Neural engine</span>
+            <strong>{modelStatus?.configured ? modelStatus.provider : 'Not linked'}</strong>
+            <span className="callout-sub">{modelStatus?.model || 'Configure API key'}</span>
+          </button>
+
+          <button type="button" className="hud-callout align-right" onClick={() => onNavigate('voice')}>
+            <i className="leader-line leader-mr" aria-hidden="true" />
+            <span className="callout-head">Voice matrix</span>
+            <strong>{wakeArmed ? 'Wake word armed' : 'Push to talk'}</strong>
+            <span className="callout-sub">Daniel · en-GB · On-device STT</span>
+          </button>
+
+          <button type="button" className="hud-callout align-right" onClick={() => onNavigate('studio')}>
+            <i className="leader-line leader-br" aria-hidden="true" />
+            <span className="callout-head">Optics &amp; cinema</span>
+            <strong>Skydive · Resolve</strong>
+            <span className="callout-sub">FFmpeg 8.1 · Kodak 2383 LUT</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Floating chamfered command dock */}
+      <section className="stark-cmd-dock" aria-label="Command input">
+        <form
+          className="stark-cmd-form"
+          onSubmit={(event) => void submitCommand(event, effectiveMode, {
+            project_id: selectedProjectId || null,
+            include_personal_preferences: includePrefs,
+            include_project_memory: Boolean(selectedProjectId) && includeProjectMemory,
+            include_project_files_metadata: Boolean(selectedProjectId) && includeFileMeta,
+          })}
+        >
+          <button
+            type="button"
+            className={'dock-mic' + (isListening ? ' listening' : '')}
+            onClick={toggleListening}
+            aria-label={isListening ? 'Stop voice input' : 'Start voice input'}
+          >
+            {isListening ? <Waveform size={19} weight="bold" /> : <Microphone size={19} />}
+          </button>
+          <input
+            value={commandText}
+            onChange={(event) => setCommandText(event.target.value)}
+            placeholder="Give M.A.R.S an objective…"
+            aria-label="Describe a task"
+          />
+          <div className="dock-mode-switch" role="group" aria-label="Request mode">
             <button
               type="button"
-              className={'mode-pill' + (effectiveMode === 'plan' ? ' active' : '')}
+              className={effectiveMode === 'plan' ? 'active' : ''}
               disabled={!canPlan}
               onClick={() => setComposerMode('plan')}
             >
-              <Sparkle size={12} />Plan with Supervisor
+              Plan
             </button>
             <button
               type="button"
-              className={'mode-pill' + (effectiveMode === 'save' ? ' active' : '')}
+              className={effectiveMode === 'save' ? 'active' : ''}
               onClick={() => setComposerMode('save')}
             >
-              Quick save
+              Save
             </button>
           </div>
-          <form
-            className="request-form"
-            onSubmit={(event) => void submitCommand(event, effectiveMode, {
-              project_id: selectedProjectId || null,
-              include_personal_preferences: includePrefs,
-              include_project_memory: Boolean(selectedProjectId) && includeProjectMemory,
-              include_project_files_metadata: Boolean(selectedProjectId) && includeFileMeta,
-            })}
+          <button
+            className="dock-send"
+            type="submit"
+            disabled={isPlanning || !commandText.trim()}
+            aria-label={effectiveMode === 'plan' ? 'Plan with Supervisor' : 'Save request'}
           >
-            <input value={commandText} onChange={(event) => setCommandText(event.target.value)} placeholder="Tell M.A.R.S what you need…" aria-label="Describe a task" />
-            <button type="button" className={'voice-button' + (isListening ? ' listening' : '')} onClick={toggleListening} aria-label={isListening ? 'Stop voice input' : 'Start voice input'}>
-              {isListening ? <Waveform size={19} weight="bold" /> : <Microphone size={19} weight="regular" />}
-            </button>
-            <button className="send-button" type="submit" disabled={isPlanning || !commandText.trim()} aria-label={effectiveMode === 'plan' ? 'Create and plan task with Supervisor' : 'Save request to queue'}>
-              {isPlanning ? <Clock size={17} /> : <PaperPlaneRight size={18} weight="fill" />}
-            </button>
-          </form>
+            {isPlanning ? <Clock size={17} /> : <PaperPlaneRight size={17} weight="fill" />}
+          </button>
+        </form>
+        <div className="dock-meta-row">
           <details className="composer-context-details">
             <summary>
               Context options
-              {(selectedProjectId || includePrefs || includeProjectMemory || includeFileMeta) && (
-                <span> · custom</span>
-              )}
+              {(selectedProjectId || includePrefs || includeProjectMemory || includeFileMeta) && <span> (active)</span>}
             </summary>
             <div className="composer-context-controls">
               <label htmlFor="composer-project">
@@ -1422,96 +1487,27 @@ function OverviewScreen({
               </label>
               <label className="composer-check">
                 <input type="checkbox" checked={includePrefs} onChange={(event) => setIncludePrefs(event.currentTarget.checked)} />
-                <span>Personal preferences</span>
+                <span>Preferences</span>
               </label>
               <label className="composer-check">
                 <input type="checkbox" disabled={!selectedProjectId} checked={Boolean(selectedProjectId) && includeProjectMemory} onChange={(event) => setIncludeProjectMemory(event.currentTarget.checked)} />
-                <span>Project memories</span>
+                <span>Project memory</span>
               </label>
               <label className="composer-check">
                 <input type="checkbox" disabled={!selectedProjectId} checked={Boolean(selectedProjectId) && includeFileMeta} onChange={(event) => setIncludeFileMeta(event.currentTarget.checked)} />
-                <span>File names & sizes</span>
+                <span>File metadata</span>
               </label>
             </div>
           </details>
-          <div className="composer-note">
-            <span>{isPlanning ? 'Supervisor is interpreting intent & checking policy…' : effectiveMode === 'plan' ? 'Enter to plan (plan only — no actions execute)' : 'Enter to save request'}</span>
-            <span className="note-divider" />
-            Context is opt-in only
-          </div>
-        </div>
-        <div className="command-art">
-          <JarvisCoreOrb
-            state={orbState}
-            size={236}
-            paused={motionPaused}
-            onClick={toggleListening}
-            ariaLabel="Toggle M.A.R.S voice input"
-          />
+          <span className="dock-hint">
+            {isPlanning ? 'Synthesizing policy-checked plan…' : 'Consequential actions always pause for approval.'}
+          </span>
         </div>
       </section>
 
-      <div className="overview-grid">
-        <section className="content-section task-section">
-          <div className="section-heading">
-            <div><div className="section-title-row"><h2>In motion</h2><span className="soft-count">{runningTask ? '01' : '00'}</span></div><p>Tasks currently moving through the system</p></div>
-            <button className="text-link" onClick={() => onNavigate('activity')}>All activity<ArrowRight size={15} /></button>
-          </div>
-          {runningTask ? <TaskCard task={runningTask} /> : <EmptyState title="No active executions" detail={plannedCount ? `${plannedCount} task plan${plannedCount === 1 ? ' is' : 's are'} ready to review in Activity.` : 'Submit a request above to create a policy-checked plan.'} />}
-          <div className="task-summary-row">
-            <div className="summary-item"><span className="summary-number">{plannedCount.toString().padStart(2, '0')}</span><span>Planned</span></div>
-            <span className="summary-divider" />
-            <div className="summary-item"><span className="summary-number">{tasks.filter((task) => task.status === 'Queued').length.toString().padStart(2, '0')}</span><span>Queued</span></div>
-            <span className="summary-divider" />
-            <button className="summary-item approval-summary" onClick={() => onNavigate('activity')}><span className="summary-number">{String(pendingApprovalCount).padStart(2, '0')}</span><span>Needs approval</span><ArrowUpRight size={14} /></button>
-          </div>
-        </section>
-
-        <section className="content-section system-section">
-          <div className="section-heading">
-            <div><div className="section-title-row"><h2>System status</h2><span className={'status-label' + (apiState === 'connected' ? ' connected' : '')}><i className="status-dot" />{apiState === 'connected' ? 'API ONLINE' : 'LOCAL'}</span></div><p>Your M.A.R.S host at a glance</p></div>
-            <button className="icon-more" aria-label="System status details" onClick={() => onNavigate('integrations')}><DotsThree size={21} /></button>
-          </div>
-          <div className="system-host-row">
-            <div className="host-avatar"><Cpu size={19} /></div>
-            <div><strong>MacBook Air M4</strong><span>Primary execution host</span></div>
-            <span className="online-label"><i className="online-dot" />{systemStatus?.emergency_stop ? 'Paused' : 'Available'}</span>
-          </div>
-          <div className="system-list">
-            <div className="system-row"><span><Brain size={16} />Model gateway</span><span className={modelStatus?.configured ? 'available-state' : 'unavailable-state'}>{modelStatus?.configured ? `${modelStatus.provider} configured` : apiState === 'connected' ? 'Provider not configured' : 'Unavailable'}</span></div>
-            <div className="system-row"><span><Lightning size={16} />Host tools detected</span><span className={installedCount > 0 ? 'available-state' : 'unavailable-state'}>{capabilityCatalog ? `${installedCount} installed` : 'Offline'}</span></div>
-            <div className="system-row"><span><Globe size={16} />Integrations</span><span className="unavailable-state">0 connected</span></div>
-            <div className="system-row"><span><ShieldCheck size={16} />Policy engine</span><span className={apiState === 'connected' ? 'available-state' : 'unavailable-state'}>{apiState === 'connected' ? 'R0–R4 active' : 'Offline'}</span></div>
-          </div>
-          <button className="system-footer-link" onClick={() => onNavigate('capabilities')}>Inspect host capabilities<ArrowRight size={15} /></button>
-        </section>
+      <div className="stark-briefing-strip">
+        <MorningBriefingCard apiState={apiState} metrics={metrics} onSpeakText={onSpeakText} onToast={onToast} />
       </div>
-
-      <section className="content-section workspace-preview">
-        <div className="section-heading">
-          <div><div className="section-title-row"><h2>Workspace</h2><span className="soft-count">{String(projects.length).padStart(2, '0')}</span></div><p>Projects and context close at hand</p></div>
-          <button className="text-link" onClick={() => onNavigate('workspace')}>Open workspace<ArrowRight size={15} /></button>
-        </div>
-        <div className="workspace-strip">
-          {projects.length ? projects.slice(0, 2).map((project, index) => <button className="workspace-tile" key={project.id} onClick={() => onNavigate('workspace')}>
-            <span className="tile-overline"><span className={'tile-mark' + (index ? ' pale' : '')}>{index ? <FileText size={14} /> : <Sparkle size={14} />}</span>{project.status === 'active' ? 'ACTIVE PROJECT' : 'ARCHIVED PROJECT'}</span>
-            <strong>{project.name}</strong>
-            <span className="tile-description">{project.description || 'No project description yet.'}</span>
-            <span className={'tile-bottom' + (project.status === 'archived' ? ' muted' : '')}><span className="tiny-status-dot" />{project.status === 'active' ? 'Active' : 'Archived'}<ArrowUpRight size={15} /></span>
-          </button>) : <EmptyState title="No projects yet" detail="Create a workspace project to keep its context close at hand." />}
-          <button className="workspace-add" onClick={() => onNavigate('workspace')}><span><Plus size={18} /></span><strong>Manage projects</strong><small>Open your local workspace</small></button>
-        </div>
-      </section>
-
-      <div className="overview-bottom-grid">
-        <section className="content-section memory-teaser">
-          <div className="teaser-icon"><Brain size={19} /></div>
-          <div className="teaser-copy"><h2>Memory, with you in control.</h2><p>Review the preferences you keep in your M.A.R.S profile.</p></div>
-          <button className="circle-arrow" onClick={() => onNavigate('memory')} aria-label="Open memory"><ArrowRight size={17} /></button>
-        </section>
-        <section className="principle-note"><span className="principle-line" /><p>Every consequential action waits for your approval.</p><span className="principle-caption">USER CONTROL · ALWAYS</span></section>
-      </div>
-      <MorningBriefingCard apiState={apiState} metrics={metrics} onSpeakText={onSpeakText} onToast={onToast} />
     </div>
   )
 }
@@ -1678,20 +1674,6 @@ function VoiceScreen({
         </section>
       </div>
     </div>
-  )
-}
-
-function TaskCard({ task }: { task: Task }) {
-  return (
-    <article className="task-card">
-      <div className="task-card-icon"><Sparkle size={17} /></div>
-      <div className="task-card-main">
-        <div className="task-title-row"><h3>{task.title}</h3><span className={'task-status ' + task.status.toLowerCase()}><i />{task.status}</span></div>
-        <p>{task.detail}</p>
-        <div className="task-meta"><span><span className="agent-marker">M</span>{task.agent}</span><span className="meta-separator" /><span><Clock size={13} />{task.time}</span></div>
-        {task.progress !== undefined && <div className="task-progress"><span style={{ width: task.progress + '%' }} /></div>}
-      </div>
-    </article>
   )
 }
 
