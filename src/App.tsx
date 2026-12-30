@@ -13,6 +13,7 @@ import {
   Clock,
   Code,
   Cpu,
+  Crosshair,
   DotsThree,
   FileText,
   FolderOpen,
@@ -68,6 +69,7 @@ import {
   probeMarsModelProvider,
   respondToMarsApproval,
   resumeMarsSystem,
+  sendMarsSmartCommand,
   subscribeToMarsEvents,
   synthesizeMarsJarvisAudio,
   toUiTask,
@@ -87,6 +89,7 @@ import {
   type ApiProjectFile,
   type ApiProjectMemory,
   type ApiRegistry,
+  type ApiSkydiveGuideResponse,
   type ApiSystemControlState,
   type ApiTaskPlanDetail,
   type ApiVoiceCatalog,
@@ -101,8 +104,10 @@ import {
   ResearchCreativeAssetsPanel,
   ToolsAndAgentsPanel,
 } from './components/OperationsPanels'
+import { JarvisCoreOrb, type CoreOrbState } from './components/JarvisCoreOrb'
+import { SkydivePanel } from './components/SkydivePanel'
 
-type PageKey = 'overview' | 'voice' | 'activity' | 'workspace' | 'integrations' | 'memory' | 'capabilities'
+type PageKey = 'overview' | 'voice' | 'skydive' | 'activity' | 'workspace' | 'integrations' | 'memory' | 'capabilities'
 type TaskStatus = 'Running' | 'Queued' | 'Complete' | 'Cancelled'
 type Task = UiTask & { progress?: number }
 
@@ -111,8 +116,9 @@ type ConversationEntry = { id: string; text: string; source: 'voice' | 'text'; c
 type VoiceTranscriptPayload = { transcript: string; is_final: boolean }
 
 const navItems = [
-  { id: 'overview' as const, label: 'Overview', icon: SquaresFour },
+  { id: 'overview' as const, label: 'HUD Core', icon: SquaresFour },
   { id: 'voice' as const, label: 'Voice', icon: Waveform },
+  { id: 'skydive' as const, label: 'Skydive', icon: Crosshair },
   { id: 'activity' as const, label: 'Activity', icon: Pulse },
   { id: 'workspace' as const, label: 'Workspace', icon: FolderOpen },
   { id: 'integrations' as const, label: 'Integrations', icon: GearSix },
@@ -154,8 +160,21 @@ function App() {
   const [voicePersona, setVoicePersona] = useState<'jarvis' | 'neutral'>('jarvis')
   const [jarvisRateWpm, setJarvisRateWpm] = useState(178)
   const [autoSpeakReplies, setAutoSpeakReplies] = useState(true)
+  const [wakeArmed, setWakeArmed] = useState(false)
+  const [wakeCapturing, setWakeCapturing] = useState(false)
+  const [smartTranscript, setSmartTranscript] = useState('')
+  const [smartReply, setSmartReply] = useState('')
+  const [isSmartRouting, setIsSmartRouting] = useState(false)
+  const [silenceDelayMs, setSilenceDelayMs] = useState(1800)
+  const [motionPaused, setMotionPaused] = useState(false)
+  const [externalSkydiveGuide, setExternalSkydiveGuide] = useState<ApiSkydiveGuideResponse | null>(null)
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const audioUrlRef = useRef<string | null>(null)
+  const webWakeRef = useRef<MarsSpeechApi | null>(null)
+  const silenceTimerRef = useRef<number | null>(null)
+  const wakeCapturedTextRef = useRef('')
+  const wakePhaseRef = useRef<'standby' | 'capturing'>('standby')
+  const smartDispatchRef = useRef<(text: string, source: 'wake_voice' | 'voice' | 'hotkey') => void>(() => undefined)
   const [activityLogMessage, setActivityLogMessage] = useState('Task and execution history is unavailable while the local API is offline.')
   const [commandText, setCommandText] = useState('')
   const [composerProjectId, setComposerProjectId] = useState('')
@@ -316,6 +335,177 @@ function App() {
   useEffect(() => {
     try { localStorage.setItem('mars-jarvis-voice-v1', selectedJarvisVoice) } catch { /* ignore */ }
   }, [selectedJarvisVoice])
+
+  const executeSmartPrompt = async (prompt: string, source: 'wake_voice' | 'voice' | 'hotkey' = 'wake_voice') => {
+    const clean = prompt.trim()
+    if (!clean || isSmartRouting) return
+    if (apiState !== 'connected') {
+      notify('Connect the local API to run hands-free smart commands.')
+      return
+    }
+    setWakeCapturing(false)
+    setSmartTranscript(clean)
+    setIsSmartRouting(true)
+    setIsResponding(true)
+    try {
+      const result = await sendMarsSmartCommand(clean, source, voicePersona)
+      setSmartReply(result.spoken_reply)
+      const nowIso = new Date().toISOString()
+      const assistantEntry: ConversationEntry = {
+        id: crypto.randomUUID(),
+        text: result.spoken_reply,
+        source: 'text',
+        role: 'assistant',
+        provider: result.mode,
+        model: result.risk_level,
+        createdAt: nowIso,
+      }
+      const userEntry: ConversationEntry = {
+        id: crypto.randomUUID(),
+        text: clean,
+        source: 'voice',
+        role: 'user',
+        createdAt: nowIso,
+      }
+      setConversations((current) => [assistantEntry, userEntry, ...current].slice(0, 100))
+      if (result.mode === 'skydive_guide' && result.payload && 'capture_id' in result.payload) {
+        setExternalSkydiveGuide(result.payload as unknown as ApiSkydiveGuideResponse)
+        setPage('skydive')
+      }
+      if (result.task_id) {
+        void getMarsTasks().then((rows) => setTasks(rows.map(toUiTask))).catch(() => undefined)
+      }
+      void getMarsAuditEvents(50).then(setAuditEvents).catch(() => undefined)
+      void getMarsMetrics().then(setMetrics).catch(() => undefined)
+      if (autoSpeakReplies) void speakResponse(result.spoken_reply)
+      notify(`${result.mode.replaceAll('_', ' ')}: ${result.detail}`)
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Smart command failed.')
+    } finally {
+      setIsSmartRouting(false)
+      setIsResponding(false)
+    }
+  }
+  smartDispatchRef.current = (text, source) => { void executeSmartPrompt(text, source) }
+
+  // Native Tauri global wake-word ("MARS"), silence auto-execution & hotkey listeners.
+  useEffect(() => {
+    if (!isTauri()) return
+    const cleanups: Array<() => void> = []
+    void (async () => {
+      try {
+        cleanups.push(await listen('mars-wake-detected', () => {
+          stopSpeaking()
+          setWakeCapturing(true)
+          setSmartReply('')
+        }))
+        cleanups.push(await listen<{ transcript: string }>('mars-smart-transcript', (event) => {
+          setSmartTranscript(event.payload.transcript)
+        }))
+        cleanups.push(await listen<{ prompt: string }>('mars-smart-prompt-ready', (event) => {
+          const prompt = (event.payload.prompt || '').trim()
+          if (prompt) smartDispatchRef.current(prompt, 'wake_voice')
+        }))
+        cleanups.push(await listen<{ armed: boolean; capturing: boolean }>('mars-wake-status', (event) => {
+          setWakeArmed(event.payload.armed)
+          setWakeCapturing(event.payload.capturing)
+        }))
+        cleanups.push(await listen('mars-open-skydive', () => {
+          setPage('skydive')
+        }))
+      } catch {
+        // Ignore when event permissions are unavailable.
+      }
+    })()
+    return () => {
+      cleanups.forEach((fn) => fn())
+    }
+  }, [])
+
+  // Web Speech fallback wake-word listener when running in browser preview.
+  const toggleWakeListener = async () => {
+    const isMacTauri = isTauri() && /Macintosh|Mac OS X|MacIntel/i.test(navigator.userAgent + navigator.platform)
+    if (isMacTauri) {
+      try {
+        if (wakeArmed) {
+          await invoke('stop_wake_listener')
+          setWakeArmed(false)
+          setWakeCapturing(false)
+          notify('Background wake listener paused.')
+        } else {
+          await invoke('start_wake_listener', { locale: speechLocale, silenceMs: silenceDelayMs })
+          setWakeArmed(true)
+          notify('Always-on wake listener armed. Say "Mars" followed by your command.')
+        }
+      } catch (error) {
+        notify('Wake listener could not start: ' + (error instanceof Error ? error.message : String(error)))
+      }
+      return
+    }
+
+    if (wakeArmed) {
+      if (silenceTimerRef.current !== null) window.clearTimeout(silenceTimerRef.current)
+      webWakeRef.current?.stop()
+      webWakeRef.current = null
+      wakePhaseRef.current = 'standby'
+      setWakeArmed(false)
+      setWakeCapturing(false)
+      notify('Browser wake listener paused.')
+      return
+    }
+
+    const SpeechApi = (window as MarsWindow).SpeechRecognition ?? (window as MarsWindow).webkitSpeechRecognition
+    if (!SpeechApi) {
+      notify('Speech recognition is unavailable in this browser. Use the dedicated M.A.R.S Mac app for always-on wake word.')
+      return
+    }
+    const recognition = new SpeechApi()
+    recognition.lang = speechLocale
+    recognition.interimResults = true
+    ;(recognition as unknown as { continuous: boolean }).continuous = true
+    recognition.onresult = (event) => {
+      const results = event.results
+      const latest = results[results.length - 1]?.[0]?.transcript || ''
+      const match = /\b(?:hey\s+|ok(?:ay)?\s+)?(?:mars|m\.a\.r\.s\.?)\b[,:\s]*(.*)$/i.exec(latest)
+      if (wakePhaseRef.current === 'standby' && match) {
+        wakePhaseRef.current = 'capturing'
+        setWakeCapturing(true)
+        stopSpeaking()
+        const tail = (match[1] || '').trim()
+        wakeCapturedTextRef.current = tail
+        setSmartTranscript(tail)
+      } else if (wakePhaseRef.current === 'capturing') {
+        const cleaned = match ? (match[1] || '').trim() : latest.trim()
+        if (cleaned) {
+          wakeCapturedTextRef.current = cleaned
+          setSmartTranscript(cleaned)
+        }
+      }
+      if (wakePhaseRef.current === 'capturing' && wakeCapturedTextRef.current.trim()) {
+        if (silenceTimerRef.current !== null) window.clearTimeout(silenceTimerRef.current)
+        silenceTimerRef.current = window.setTimeout(() => {
+          const finalPrompt = wakeCapturedTextRef.current.trim()
+          wakeCapturedTextRef.current = ''
+          wakePhaseRef.current = 'standby'
+          setWakeCapturing(false)
+          if (finalPrompt) smartDispatchRef.current(finalPrompt, 'wake_voice')
+        }, silenceDelayMs)
+      }
+    }
+    recognition.onend = () => {
+      if (webWakeRef.current === recognition) {
+        try { recognition.start() } catch { setWakeArmed(false) }
+      }
+    }
+    webWakeRef.current = recognition
+    try {
+      recognition.start()
+      setWakeArmed(true)
+      notify('Wake listener armed. Say "Mars" followed by your request—it executes automatically when you pause.')
+    } catch {
+      notify('Could not start microphone wake listener.')
+    }
+  }
 
   useEffect(() => {
     let active = true
@@ -847,14 +1037,28 @@ function App() {
           </div>
           <DotsThree size={20} weight="bold" className="host-more" />
         </div>
-        <div className="sidebar-footnote">M.A.R.S desktop · 0.1 preview</div>
+        <div className="sidebar-controls-row">
+          <div className="sidebar-footnote">M.A.R.S · HUD 2.0</div>
+          <button type="button" className="fx-toggle" onClick={() => setMotionPaused((p) => !p)}>
+            {motionPaused ? 'Play FX' : 'Pause FX'}
+          </button>
+        </div>
       </aside>
 
       <main className="main-area">
         <header className="topbar">
-          <div className="breadcrumb"><span>CONTROL ROOM</span><span className="crumb-slash">/</span><strong>{pageTitle}</strong></div>
+          <div className="breadcrumb"><span>STARK HUD</span><span className="crumb-slash">/</span><strong>{pageTitle}</strong></div>
           <div className="topbar-actions">
-            <span className={'preview-status' + (apiState === 'connected' ? ' connected' : '')}><i className="status-dot" /> {apiState === 'connected' ? 'API CONNECTED' : apiState === 'checking' ? 'CONNECTING' : 'LOCAL PREVIEW'}</span>
+            <button
+              type="button"
+              className={'wake-toggle-btn' + (wakeCapturing ? ' capturing' : wakeArmed ? ' armed' : '')}
+              onClick={() => void toggleWakeListener()}
+              aria-pressed={wakeArmed}
+            >
+              <span className="wake-dot" />
+              {wakeCapturing ? 'LISTENING…' : wakeArmed ? 'WAKE: "MARS" ARMED' : 'ARM WAKE "MARS"'}
+            </button>
+            <span className={'preview-status' + (apiState === 'connected' ? ' connected' : '')}><i className="status-dot" /> {apiState === 'connected' ? 'API ONLINE' : apiState === 'checking' ? 'LINKING' : 'OFFLINE'}</span>
             <button className="icon-button search-trigger" aria-label="Search pages" onClick={() => setSearchOpen(true)}>
               <MagnifyingGlass size={18} />
               <span>Search</span>
@@ -871,6 +1075,18 @@ function App() {
         </header>
 
         <div className="page-scroll">
+          {(wakeCapturing || isSmartRouting || smartReply) && (
+            <div className="smart-voice-banner" role="status" aria-live="polite">
+              <Waveform size={20} />
+              <div>
+                <strong>{isSmartRouting ? 'M.A.R.S executing smart command…' : wakeCapturing ? 'Capturing prompt — pauses auto-execute' : 'Last smart response'}</strong>
+                <p>{wakeCapturing || isSmartRouting ? (smartTranscript || 'Listening for your request…') : smartReply}</p>
+              </div>
+              {smartReply && !wakeCapturing && !isSmartRouting && (
+                <button type="button" className="archive-project-button" onClick={() => setSmartReply('')}>Dismiss</button>
+              )}
+            </div>
+          )}
           {systemStatus?.emergency_stop && (
             <div className="emergency-banner" role="alert">
               <ShieldWarning size={18} />
@@ -899,9 +1115,33 @@ function App() {
               systemStatus={systemStatus}
               capabilityCatalog={capabilityCatalog}
               metrics={metrics}
+              orbState={
+                systemStatus?.emergency_stop
+                  ? 'stopped'
+                  : isSpeaking
+                    ? 'speaking'
+                    : isPlanning || isResponding || isSmartRouting
+                      ? 'thinking'
+                      : isListening || wakeCapturing
+                        ? 'listening'
+                        : wakeArmed
+                          ? 'armed'
+                          : 'idle'
+              }
+              motionPaused={motionPaused}
               onSpeakText={(text) => void speakResponse(text)}
               onToast={notify}
               pendingApprovalCount={approvalRequests.filter((item) => item.status === 'pending').length}
+            />
+          )}
+          {page === 'skydive' && (
+            <SkydivePanel
+              apiState={apiState}
+              emergencyStopped={Boolean(systemStatus?.emergency_stop)}
+              externalGuide={externalSkydiveGuide}
+              onSpeak={(text) => void speakResponse(text)}
+              onToast={notify}
+              onEmergencyStop={() => void toggleEmergencyStop(true, 'Halted from Skydive HUD.')}
             />
           )}
           {page === 'voice' && <VoiceScreen
@@ -916,12 +1156,18 @@ function App() {
             voicePersona={voicePersona}
             rateWpm={jarvisRateWpm}
             autoSpeak={autoSpeakReplies}
+            silenceDelayMs={silenceDelayMs}
+            wakeArmed={wakeArmed}
+            wakeCapturing={wakeCapturing}
+            motionPaused={motionPaused}
             draftSource={inputSourceRef.current}
             onLocaleChange={setSpeechLocale}
             onVoiceChange={setSelectedJarvisVoice}
             onPersonaChange={setVoicePersona}
             onRateChange={setJarvisRateWpm}
             onAutoSpeakChange={setAutoSpeakReplies}
+            onSilenceDelayChange={setSilenceDelayMs}
+            onToggleWake={() => void toggleWakeListener()}
             onCommandChange={updateTypedCommand}
             onToggleListening={toggleListening}
             onAskMars={askMars}
@@ -1058,6 +1304,8 @@ function OverviewScreen({
   systemStatus,
   capabilityCatalog,
   metrics,
+  orbState,
+  motionPaused,
   onSpeakText,
   onToast,
   pendingApprovalCount,
@@ -1078,6 +1326,8 @@ function OverviewScreen({
   systemStatus: ApiSystemControlState | null
   capabilityCatalog: ApiCapabilityCatalog | null
   metrics: ApiMetrics | null
+  orbState: CoreOrbState
+  motionPaused: boolean
   onSpeakText: (text: string) => void
   onToast: (message: string) => void
   pendingApprovalCount: number
@@ -1175,11 +1425,14 @@ function OverviewScreen({
             Context is opt-in only
           </div>
         </div>
-        <div className="command-art" aria-hidden="true">
-          <div className="orbit orbit-one" /><div className="orbit orbit-two" /><div className="orbit orbit-three" />
-          <div className="orbit-core"><span className="core-mark">M</span></div>
-          <div className="orbit-node node-one" /><div className="orbit-node node-two" /><div className="orbit-node node-three" />
-          <div className="art-caption"><span>01</span> PERSONAL INTELLIGENCE</div>
+        <div className="command-art">
+          <JarvisCoreOrb
+            state={orbState}
+            size={236}
+            paused={motionPaused}
+            onClick={toggleListening}
+            ariaLabel="Toggle M.A.R.S voice input"
+          />
         </div>
       </section>
 
@@ -1260,12 +1513,18 @@ function VoiceScreen({
   voicePersona,
   rateWpm,
   autoSpeak,
+  silenceDelayMs,
+  wakeArmed,
+  wakeCapturing,
+  motionPaused,
   draftSource,
   onLocaleChange,
   onVoiceChange,
   onPersonaChange,
   onRateChange,
   onAutoSpeakChange,
+  onSilenceDelayChange,
+  onToggleWake,
   onCommandChange,
   onToggleListening,
   onAskMars,
@@ -1286,12 +1545,18 @@ function VoiceScreen({
   voicePersona: 'jarvis' | 'neutral'
   rateWpm: number
   autoSpeak: boolean
+  silenceDelayMs: number
+  wakeArmed: boolean
+  wakeCapturing: boolean
+  motionPaused: boolean
   draftSource: 'voice' | 'text'
   onLocaleChange: (locale: string) => void
   onVoiceChange: (voice: string) => void
   onPersonaChange: (persona: 'jarvis' | 'neutral') => void
   onRateChange: (rate: number) => void
   onAutoSpeakChange: (enabled: boolean) => void
+  onSilenceDelayChange: (ms: number) => void
+  onToggleWake: () => void
   onCommandChange: (text: string) => void
   onToggleListening: () => void
   onAskMars: () => void
@@ -1320,9 +1585,24 @@ function VoiceScreen({
             <div><strong>{isListening ? 'Listening' : isResponding ? 'Thinking' : isSpeaking ? 'Speaking' : 'Ready'}</strong><span>{isListening ? 'Speak naturally, then stop listening.' : isResponding ? 'Waiting for the configured model provider.' : isSpeaking ? 'Read-aloud is active.' : 'Speech recognition runs on the current host.'}</span></div>
             <span className={'voice-state-dot' + (isListening || isResponding || isSpeaking ? ' active' : '')} />
           </div>
+          <div className="voice-orb-inline">
+            <JarvisCoreOrb
+              size={156}
+              paused={motionPaused}
+              state={isSpeaking ? 'speaking' : isResponding ? 'thinking' : isListening || wakeCapturing ? 'listening' : wakeArmed ? 'armed' : 'idle'}
+              onClick={onToggleListening}
+            />
+          </div>
           <button className={'voice-start-button' + (isListening ? ' active' : '')} onClick={onToggleListening}>
-            <Microphone size={18} />{isListening ? 'Stop listening' : 'Start listening'}
+            <Microphone size={18} />{isListening ? 'Stop listening' : 'Push to talk'}
           </button>
+          <button type="button" className={'voice-start-button' + (wakeArmed ? ' active' : '')} onClick={onToggleWake}>
+            <Waveform size={18} />{wakeArmed ? 'Disarm wake word ("MARS")' : 'Arm always-on wake word ("MARS")'}
+          </button>
+          <label className="speech-locale-control">
+            <span>Auto-execute silence ({(silenceDelayMs / 1000).toFixed(1)} s)</span>
+            <input type="range" min={1000} max={3500} step={200} value={silenceDelayMs} onChange={(e) => onSilenceDelayChange(Number(e.currentTarget.value))} aria-label="Silence timeout before auto-execution" />
+          </label>
           <label className="speech-locale-control"><span>Speech language</span><select value={locale} onChange={(event) => onLocaleChange(event.target.value)}>
             {knownLocales.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
             {!knownLocales.some(([value]) => value === locale) && <option value={locale}>{locale}</option>}
