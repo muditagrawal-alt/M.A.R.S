@@ -108,6 +108,7 @@ export function SkydivePanel({
     try {
       const res = await executeMarsSkydiveAction({
         action: target.action,
+        proposal_id: target.id,
         x_pct: target.x_pct,
         y_pct: target.y_pct,
         text: target.text,
