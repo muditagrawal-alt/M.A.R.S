@@ -12,22 +12,28 @@
   "app": {
     "windows": [
       {
-        "title": "M.A.R.S \u2014 Personal Intelligence",
+        "label": "main",
+        "title": "M.A.R.S \u2014 J.A.R.V.I.S. HUD",
         "width": 1440,
         "height": 960,
         "minWidth": 980,
         "minHeight": 700,
-        "resizable": true
+        "resizable": true,
+        "backgroundColor": "#040910"
       }
     ]
   },
   "bundle": {
     "active": true,
     "targets": "all",
+    "resources": [
+      "bin/mars-skydive-helper"
+    ],
     "macOS": {
       "minimumSystemVersion": "13.0"
     },
     "icon": [
+      "icons/icon.icns",
       "icons/icon.png"
     ]
   }
