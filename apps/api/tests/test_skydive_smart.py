@@ -153,6 +153,21 @@ def test_skydive_propose_and_execute_policy_gates(tmp_path, monkeypatch):
         assert blocked_r3.status_code == 403
         assert helper_calls == []
 
+        # Confirmed R3 WITHOUT proposal_id must be blocked by HITL guardrail!
+        no_prop = client.post(
+            "/api/v1/skydive/execute-action",
+            json={
+                "action": "click",
+                "x_pct": 50,
+                "y_pct": 50,
+                "label": "Delete old item",
+                "risk_level": "R3",
+                "confirmed": True,
+            },
+        )
+        assert no_prop.status_code == 403
+        assert helper_calls == []
+
         # R4 must always be blocked even if confirmed=True.
         blocked_r4 = client.post(
             "/api/v1/skydive/execute-action",
@@ -167,11 +182,13 @@ def test_skydive_propose_and_execute_policy_gates(tmp_path, monkeypatch):
         assert blocked_r4.status_code == 403
         assert helper_calls == []
 
-        # Confirmed R3 succeeds and scales percentages to screen coordinates.
+        # Confirmed R3 WITH valid proposed proposal_id succeeds ONCE, then replay is blocked!
+        proposal_id = prop.json()["id"]
         ok = client.post(
             "/api/v1/skydive/execute-action",
             json={
                 "action": "click",
+                "proposal_id": proposal_id,
                 "x_pct": 50,
                 "y_pct": 50,
                 "label": "Open Finder item",
@@ -182,6 +199,21 @@ def test_skydive_propose_and_execute_policy_gates(tmp_path, monkeypatch):
         assert ok.status_code == 200
         assert ok.json()["ok"] is True
         assert helper_calls == [["click", "720.0", "450.0"]]
+
+        replay = client.post(
+            "/api/v1/skydive/execute-action",
+            json={
+                "action": "click",
+                "proposal_id": proposal_id,
+                "x_pct": 50,
+                "y_pct": 50,
+                "label": "Open Finder item",
+                "risk_level": "R3",
+                "confirmed": True,
+            },
+        )
+        assert replay.status_code == 403
+        assert len(helper_calls) == 1
 
         # Emergency stop blocks execute-action.
         client.post("/api/v1/system/emergency-stop", json={"reason": "test"})
