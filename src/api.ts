@@ -884,6 +884,133 @@ export function getMarsMetrics() {
   return apiFetch<ApiMetrics>('/api/v1/metrics')
 }
 
+export type ApiSkydiveStatus = {
+  available: boolean
+  platform: string
+  helper_path: string | null
+  screen_recording: boolean
+  accessibility: boolean
+  frontmost_app: string
+  screen_width: number
+  screen_height: number
+  note: string
+}
+
+export type ApiSkydiveAnnotation = {
+  label: string
+  explanation: string
+  kind: 'ring' | 'box' | 'arrow' | 'label'
+  x_pct: number
+  y_pct: number
+  w_pct: number
+  h_pct: number
+}
+
+export type ApiSkydiveGuideResponse = {
+  capture_id: string
+  image_filename: string
+  image_url: string
+  frontmost_app: string
+  summary: string
+  spoken_reply: string
+  annotations: ApiSkydiveAnnotation[]
+  provider: string
+  model: string
+  created_at: string
+}
+
+export type ApiSkydiveActionProposal = {
+  id: string
+  capture_id: string
+  image_url: string
+  action: 'click' | 'double_click' | 'type_text' | 'hotkey' | 'scroll' | 'open_app' | 'done' | 'ask_user'
+  label: string
+  reason: string
+  spoken_reply: string
+  x_pct: number
+  y_pct: number
+  text: string
+  key: string
+  modifiers: string
+  scroll_dx: number
+  scroll_dy: number
+  app_name: string
+  risk_level: RiskLevel
+  auto_executable: boolean
+  screen_width: number
+  screen_height: number
+  provider: string
+  model: string
+  created_at: string
+}
+
+export type ApiSmartCommandResponse = {
+  mode: 'conversation' | 'tool_action' | 'skydive_guide' | 'briefing' | 'research' | 'creative' | 'plan_and_run' | 'approval_needed' | 'blocked'
+  objective: string
+  spoken_reply: string
+  detail: string
+  task_id: string | null
+  risk_level: RiskLevel
+  payload: Record<string, unknown>
+}
+
+export function getMarsSkydiveStatus() {
+  return apiFetch<ApiSkydiveStatus>('/api/v1/skydive/status')
+}
+
+export function requestMarsSkydivePermissions() {
+  return apiFetch<ApiSkydiveStatus>('/api/v1/skydive/request-permissions', { method: 'POST' })
+}
+
+export function getMarsSkydiveCaptureUrl(captureId: string) {
+  return `${apiBaseUrl}/api/v1/skydive/captures/${encodeURIComponent(captureId)}`
+}
+
+export function runMarsSkydiveGuide(question: string) {
+  return apiFetch<ApiSkydiveGuideResponse>('/api/v1/skydive/guide', {
+    method: 'POST',
+    body: JSON.stringify({ question }),
+  })
+}
+
+export function proposeMarsSkydiveAction(question: string) {
+  return apiFetch<ApiSkydiveActionProposal>('/api/v1/skydive/propose-action', {
+    method: 'POST',
+    body: JSON.stringify({ question }),
+  })
+}
+
+export function executeMarsSkydiveAction(payload: {
+  action: 'click' | 'double_click' | 'type_text' | 'hotkey' | 'scroll' | 'open_app'
+  x_pct: number
+  y_pct: number
+  text?: string
+  key?: string
+  modifiers?: string
+  scroll_dx?: number
+  scroll_dy?: number
+  app_name?: string
+  label?: string
+  risk_level?: RiskLevel
+  confirmed: boolean
+}) {
+  return apiFetch<{ ok: boolean; action: string; x: number; y: number; risk_level: RiskLevel }>('/api/v1/skydive/execute-action', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function sendMarsSmartCommand(
+  transcript: string,
+  source: 'wake_voice' | 'voice' | 'text' | 'hotkey' = 'wake_voice',
+  persona: 'jarvis' | 'neutral' = 'jarvis',
+) {
+  return apiFetch<ApiSmartCommandResponse>('/api/v1/smart-command', {
+    method: 'POST',
+    body: JSON.stringify({ transcript, source, persona }),
+  })
+}
+
 export function createMarsTask(objective: string, projectId?: string | null) {
   return apiFetch<ApiTask>('/api/v1/tasks', {
     method: 'POST',
