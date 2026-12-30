@@ -1226,6 +1226,99 @@ export function analyzeMarsReferences(payload: {
   })
 }
 
+export type ApiReflectionRecord = {
+  id: string
+  task_id: string | null
+  trigger: string
+  performance_score: number
+  summary: string
+  shortcomings: string[]
+  provider: string
+  model: string
+  created_at: string
+}
+
+export type ApiImprovementProposal = {
+  id: string
+  reflection_id: string
+  kind: 'extension' | 'mcp_server' | 'custom_agent' | 'ollama_model' | 'api_config' | 'lesson'
+  title: string
+  shortcoming: string
+  rationale: string
+  risk_level: RiskLevel
+  action_key: string
+  action_payload: Record<string, unknown>
+  status: 'pending_approval' | 'approved_applied' | 'needs_manual_action' | 'rejected' | 'failed'
+  approval_id: string | null
+  result_note: string
+  created_at: string
+  resolved_at: string | null
+}
+
+export type ApiReflectionLesson = {
+  id: string
+  category: string
+  lesson: string
+  source_reflection_id: string | null
+  enabled: boolean
+  created_at: string
+}
+
+export type ApiCustomAgent = {
+  id: string
+  name: string
+  role: string
+  description: string
+  accepted_tasks: string[]
+  allowed_tools: string[]
+  model_profile: 'fast' | 'reasoning' | 'multimodal'
+  max_risk_autonomous: 'R0' | 'R1'
+  enabled: boolean
+  created_at: string
+}
+
+export type ApiEvolutionStatus = {
+  latest_score: number | null
+  pending_proposals: number
+  active_lessons_count: number
+  custom_agents_count: number
+  reflections: ApiReflectionRecord[]
+  proposals: ApiImprovementProposal[]
+  lessons: ApiReflectionLesson[]
+  custom_agents: ApiCustomAgent[]
+}
+
+export function getMarsEvolutionStatus() {
+  return apiFetch<ApiEvolutionStatus>('/api/v1/reflections/status')
+}
+
+export function runMarsSelfReflection(payload: { task_id?: string | null; use_model?: boolean } = {}) {
+  return apiFetch<{ reflection: ApiReflectionRecord; proposals_created: ApiImprovementProposal[] }>('/api/v1/reflections/run', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function approveAndApplyMarsProposal(proposalId: string) {
+  return apiFetch<ApiImprovementProposal>(`/api/v1/reflections/proposals/${encodeURIComponent(proposalId)}/approve-and-apply`, {
+    method: 'POST',
+  })
+}
+
+export function rejectMarsProposal(proposalId: string) {
+  return apiFetch<ApiImprovementProposal>(`/api/v1/reflections/proposals/${encodeURIComponent(proposalId)}/reject`, {
+    method: 'POST',
+  })
+}
+
+export function deleteMarsLesson(lessonId: string) {
+  return apiFetch<void>(`/api/v1/reflections/lessons/${encodeURIComponent(lessonId)}`, { method: 'DELETE' })
+}
+
+export function deleteMarsCustomAgent(agentId: string) {
+  return apiFetch<void>(`/api/v1/reflections/custom-agents/${encodeURIComponent(agentId)}`, { method: 'DELETE' })
+}
+
 export function createMarsTask(objective: string, projectId?: string | null) {
   return apiFetch<ApiTask>('/api/v1/tasks', {
     method: 'POST',
