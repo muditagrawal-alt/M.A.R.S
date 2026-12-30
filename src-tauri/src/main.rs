@@ -29,6 +29,7 @@ struct AppLifecycle {
     quitting: AtomicBool,
     sidecar: Mutex<Option<Child>>,
     wake_menu_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+    login_menu_item: Mutex<Option<MenuItem<tauri::Wry>>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -184,13 +185,32 @@ fn update_wake_menu_label(app: &AppHandle, armed: bool) {
     };
 }
 
-/// Extract text spoken *after* a wake phrase ("mars", "hey mars", "ok mars", "okay mars", "m.a.r.s").
+/// Extract text spoken *after* natural wake phrases and common Apple Speech phonetic variants.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn extract_after_wake(input: &str) -> Option<String> {
     // ASCII lowercase preserves byte lengths 1-to-1 with `input`, preventing UTF-8 slice panics.
     let lower = input.to_ascii_lowercase();
     let bytes = lower.as_bytes();
-    let triggers = ["hey mars", "okay mars", "ok mars", "m.a.r.s.", "m.a.r.s", "mars"];
+    let triggers = [
+        "excuse me mars",
+        "good morning mars",
+        "good evening mars",
+        "wake up mars",
+        "hey mars",
+        "hey marz",
+        "hi mars",
+        "hello mars",
+        "yo mars",
+        "okay mars",
+        "okay marz",
+        "ok mars",
+        "ok marz",
+        "m.a.r.s.",
+        "m.a.r.s",
+        "marrs",
+        "marz",
+        "mars",
+    ];
 
     for trigger in triggers {
         let mut search_from = 0;
@@ -201,7 +221,7 @@ fn extract_after_wake(input: &str) -> Option<String> {
             let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
             if before_ok && after_ok {
                 let tail = input[end..]
-                    .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | ';' | '.' | '-' | '!'))
+                    .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | ';' | '.' | '-' | '!' | '?'))
                     .trim();
                 return Some(tail.to_string());
             }
@@ -269,6 +289,14 @@ mod native_voice {
         thread::spawn(|| {
             let _ = Command::new("/usr/bin/afplay")
                 .arg("/System/Library/Sounds/Tink.aiff")
+                .status();
+        });
+    }
+
+    fn speak_wake_acknowledgment() {
+        thread::spawn(|| {
+            let _ = Command::new("/usr/bin/say")
+                .args(["-v", "Daniel", "-r", "185", "Yes, sir?"])
                 .status();
         });
     }
@@ -431,6 +459,7 @@ mod native_voice {
                     let transcript = update.transcript.trim().to_string();
                     let is_final = update.is_final;
                     let mut should_emit_wake = false;
+                    let mut acknowledge_only = false;
                     let mut emit_transcript: Option<String> = None;
 
                     if let Ok(mut buf) = cb_buffer.lock() {
@@ -440,7 +469,9 @@ mod native_voice {
                                 buf.wake_at = Some(Instant::now());
                                 should_emit_wake = true;
                                 cb_capturing.store(true, Ordering::Relaxed);
-                                if !tail.is_empty() {
+                                if tail.is_empty() {
+                                    acknowledge_only = true;
+                                } else {
                                     buf.captured_prompt = tail.clone();
                                     buf.last_change_at = Some(Instant::now());
                                     emit_transcript = Some(tail);
@@ -462,6 +493,9 @@ mod native_voice {
 
                     if should_emit_wake {
                         play_wake_chime();
+                        if acknowledge_only {
+                            speak_wake_acknowledgment();
+                        }
                         reveal_main_window(&cb_app);
                         let _ = cb_app.emit("mars-wake-detected", ());
                         let _ = cb_app.emit(
@@ -568,6 +602,13 @@ mod native_voice {
         Ok(())
     }
 
+    pub fn auto_arm_if_authorized(app: &AppHandle, wake_state: &WakeState) {
+        // Never trigger unsolicited macOS permission popups at login — auto-arm only once already authorized.
+        if SpeechRecognizer::authorization_status().is_authorized() {
+            let _ = spawn_wake_loop(app.clone(), wake_state, None, 1800);
+        }
+    }
+
     pub fn halt_wake_loop(app: &AppHandle, wake_state: &WakeState) {
         if let Ok(mut guard) = wake_state.0.lock() {
             if let Some(controller) = guard.take() {
@@ -664,6 +705,7 @@ mod native_voice {
         Ok(String::new())
     }
 
+    pub fn auto_arm_if_authorized(_app: &AppHandle, _wake_state: &WakeState) {}
     pub fn halt_wake_loop(_app: &AppHandle, _wake_state: &WakeState) {}
     pub fn toggle_wake_loop(_app: &AppHandle, _wake_state: &WakeState) -> bool {
         false
@@ -709,8 +751,22 @@ fn get_login_item_status() -> bool {
     login_agent_path().is_some_and(|p| p.is_file())
 }
 
+fn update_login_menu_label(app: &AppHandle, enabled: bool) {
+    let lifecycle = app.state::<AppLifecycle>();
+    if let Ok(guard) = lifecycle.login_menu_item.lock() {
+        if let Some(item) = guard.as_ref() {
+            let label = if enabled {
+                "Launch at Login: ON"
+            } else {
+                "Launch at Login: OFF"
+            };
+            let _ = item.set_text(label);
+        }
+    };
+}
+
 #[tauri::command]
-fn enable_login_item() -> Result<bool, String> {
+fn enable_login_item(app: AppHandle) -> Result<bool, String> {
     let path = login_agent_path().ok_or("HOME directory is unavailable.")?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Could not prepare LaunchAgents: {e}"))?;
@@ -731,6 +787,7 @@ fn enable_login_item() -> Result<bool, String> {
   <key>ProgramArguments</key>
   <array>
     <string>{exe_escaped}</string>
+    <string>--hidden</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
@@ -741,16 +798,18 @@ fn enable_login_item() -> Result<bool, String> {
 "#
     );
     fs::write(&path, plist).map_err(|e| format!("Could not write LaunchAgent: {e}"))?;
+    update_login_menu_label(&app, true);
     Ok(true)
 }
 
 #[tauri::command]
-fn disable_login_item() -> Result<bool, String> {
+fn disable_login_item(app: AppHandle) -> Result<bool, String> {
     if let Some(path) = login_agent_path() {
         if path.is_file() {
             fs::remove_file(&path).map_err(|e| format!("Could not remove LaunchAgent: {e}"))?;
         }
     }
+    update_login_menu_label(&app, false);
     Ok(false)
 }
 
@@ -758,19 +817,34 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let open_hud = MenuItem::with_id(app, "show-hud", "Open M.A.R.S HUD", true, None::<&str>)?;
     let toggle_wake =
         MenuItem::with_id(app, "toggle-wake", "Arm Wake \"MARS\"", true, None::<&str>)?;
+    let login_enabled = get_login_item_status();
+    let toggle_login = MenuItem::with_id(
+        app,
+        "toggle-login",
+        if login_enabled {
+            "Launch at Login: ON"
+        } else {
+            "Launch at Login: OFF"
+        },
+        true,
+        None::<&str>,
+    )?;
     let open_skydive =
         MenuItem::with_id(app, "open-skydive", "Launch Skydive", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "Quit M.A.R.S", true, None::<&str>)?;
 
-    let menu = Menu::with_items(app, &[&open_hud, &toggle_wake, &open_skydive, &sep, &quit])?;
+    let menu = Menu::with_items(app, &[&open_hud, &toggle_wake, &toggle_login, &open_skydive, &sep, &quit])?;
     if let Ok(mut guard) = app.state::<AppLifecycle>().wake_menu_item.lock() {
         *guard = Some(toggle_wake);
+    }
+    if let Ok(mut guard) = app.state::<AppLifecycle>().login_menu_item.lock() {
+        *guard = Some(toggle_login);
     }
 
     let mut builder = TrayIconBuilder::with_id("mars-tray")
         .menu(&menu)
-        .tooltip("M.A.R.S — J.A.R.V.I.S. HUD")
+        .tooltip("M.A.R.S — Stark HUD")
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show-hud" => reveal_main_window(app),
@@ -779,6 +853,13 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 let armed = native_voice::toggle_wake_loop(app, &wake_state);
                 if armed {
                     reveal_main_window(app);
+                }
+            }
+            "toggle-login" => {
+                if get_login_item_status() {
+                    let _ = disable_login_item(app.clone());
+                } else {
+                    let _ = enable_login_item(app.clone());
                 }
             }
             "open-skydive" => {
@@ -820,6 +901,13 @@ fn main() {
         .setup(|app| {
             start_api_sidecar(&app.state::<AppLifecycle>());
             let _ = setup_tray(app.handle());
+            if std::env::args().any(|arg| arg == "--hidden") {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
+            // Auto-arm always-on "Mars" / "Hey Mars" wake listening when speech permission is already granted.
+            native_voice::auto_arm_if_authorized(app.handle(), &app.state::<native_voice::WakeState>());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -874,6 +962,11 @@ mod tests {
     fn wake_phrase_matches_variants_and_strips_punctuation() {
         assert_eq!(extract_after_wake("Mars, what is my status?"), Some("what is my status?".to_string()));
         assert_eq!(extract_after_wake("hey mars open safari"), Some("open safari".to_string()));
+        assert_eq!(extract_after_wake("hi mars"), Some("".to_string()));
+        assert_eq!(extract_after_wake("Hello Mars! give me a briefing"), Some("give me a briefing".to_string()));
+        assert_eq!(extract_after_wake("yo mars check my screen"), Some("check my screen".to_string()));
+        assert_eq!(extract_after_wake("wake up mars"), Some("".to_string()));
+        assert_eq!(extract_after_wake("hey marz what time is it"), Some("what time is it".to_string()));
         assert_eq!(extract_after_wake("Okay Mars: give me a briefing"), Some("give me a briefing".to_string()));
         assert_eq!(extract_after_wake("M.A.R.S. check the screen"), Some("check the screen".to_string()));
         assert_eq!(extract_after_wake("uh background noise mars"), Some("".to_string()));
