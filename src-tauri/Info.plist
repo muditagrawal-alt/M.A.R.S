@@ -3,8 +3,12 @@
 <plist version="1.0">
 <dict>
   <key>NSMicrophoneUsageDescription</key>
-  <string>M.A.R.S uses the microphone only while you start voice input to transcribe your request on this Mac.</string>
+  <string>M.A.R.S uses the microphone on this Mac when you start voice input or arm the optional always-on "Mars" wake listener.</string>
   <key>NSSpeechRecognitionUsageDescription</key>
-  <string>M.A.R.S uses on-device speech recognition only after you start voice input.</string>
+  <string>M.A.R.S uses on-device Apple speech recognition to transcribe your voice requests and detect the "Mars" wake word locally.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>M.A.R.S Skydive captures your screen only when you invoke visual guidance or policy-gated computer control.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>M.A.R.S uses Apple Events only for user-approved macOS app actions and notifications.</string>
 </dict>
 </plist>
