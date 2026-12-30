@@ -982,6 +982,7 @@ export function proposeMarsSkydiveAction(question: string) {
 
 export function executeMarsSkydiveAction(payload: {
   action: 'click' | 'double_click' | 'type_text' | 'hotkey' | 'scroll' | 'open_app'
+  proposal_id?: string | null
   x_pct: number
   y_pct: number
   text?: string
