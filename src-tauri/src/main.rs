@@ -187,7 +187,8 @@ fn update_wake_menu_label(app: &AppHandle, armed: bool) {
 /// Extract text spoken *after* a wake phrase ("mars", "hey mars", "ok mars", "okay mars", "m.a.r.s").
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn extract_after_wake(input: &str) -> Option<String> {
-    let lower = input.to_lowercase();
+    // ASCII lowercase preserves byte lengths 1-to-1 with `input`, preventing UTF-8 slice panics.
+    let lower = input.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let triggers = ["hey mars", "okay mars", "ok mars", "m.a.r.s.", "m.a.r.s", "mars"];
 
@@ -883,5 +884,13 @@ mod tests {
         assert_eq!(extract_after_wake("I bought a marshmallow"), None);
         assert_eq!(extract_after_wake("Martial arts class"), None);
         assert_eq!(extract_after_wake("Good morning"), None);
+    }
+
+    #[test]
+    fn wake_phrase_handles_multibyte_unicode_safely() {
+        assert_eq!(
+            extract_after_wake("İstanbul café — hey mars check status"),
+            Some("check status".to_string())
+        );
     }
 }
