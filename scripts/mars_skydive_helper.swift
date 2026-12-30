@@ -273,8 +273,36 @@ case "hotkey":
     print("{\"ok\":true}")
 case "open-app":
     guard args.count >= 3 else { exit(2) }
-    let ok = NSWorkspace.shared.launchApplication(args[2])
-    print("{\"ok\":\(ok ? "true" : "false")}")
+    let appName = args[2].trimmingCharacters(in: .whitespacesAndNewlines)
+    let candidates = [
+        URL(fileURLWithPath: "/Applications/\(appName).app"),
+        URL(fileURLWithPath: "/System/Applications/\(appName).app"),
+        URL(fileURLWithPath: "/System/Applications/Utilities/\(appName).app"),
+        URL(fileURLWithPath: appName)
+    ]
+    if let appUrl = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
+        let sema = DispatchSemaphore(value: 0)
+        var opened = false
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        NSWorkspace.shared.openApplication(at: appUrl, configuration: config) { app, _ in
+            opened = (app != nil)
+            sema.signal()
+        }
+        _ = sema.wait(timeout: .now() + 5)
+        print("{\"ok\":\(opened ? "true" : "false")}")
+    } else {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = ["-a", appName]
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            print("{\"ok\":\(proc.terminationStatus == 0 ? "true" : "false")}")
+        } catch {
+            print("{\"ok\":false}")
+        }
+    }
 case "icon":
     guard args.count >= 3 else { exit(2) }
     renderJarvisIcon(outputPath: args[2])
