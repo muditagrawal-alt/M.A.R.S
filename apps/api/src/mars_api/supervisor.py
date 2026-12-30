@@ -280,6 +280,7 @@ def build_supervisor_prompt(
     objective: str,
     context_text: str,
     catalog: CapabilityCatalog,
+    learned_lessons: list[str] | None = None,
 ) -> str:
     """Build the stateless Supervisor intent & DAG planning prompt."""
     available = [item.id for item in catalog.items if item.status in {"available", "enabled"}]
@@ -321,6 +322,9 @@ def build_supervisor_prompt(
     ]
     if context_text:
         parts.append(context_text)
+    if learned_lessons:
+        lesson_block = "\n".join(f"- {lesson[:320]}" for lesson in learned_lessons[:10])
+        parts.append(wrap_untrusted_data("LEARNED_LESSONS", lesson_block))
     return "\n\n".join(parts)
 
 
